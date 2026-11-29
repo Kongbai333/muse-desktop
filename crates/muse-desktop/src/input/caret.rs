@@ -76,10 +76,19 @@ impl Caret {
         let Some(mut delay) = self.phase().1 else {
             return;
         };
-        self.timer = Some(cx.spawn(async move |caret, cx| {
+        let retry_delay = self.interval.unwrap_or(delay);
+        let focus = focus.clone();
+        // WebView2 construction/cookie reads pump native messages while the
+        // save handler still owns GPUI's App. Enter through the window context
+        // so a timer cannot recursively borrow it via AsyncApp::update_entity.
+        self.timer = Some(cx.spawn_in(window, async move |caret, cx| {
             loop {
                 cx.background_executor().timer(delay).await;
-                let Ok(Some(next)) = caret.update(cx, |caret, cx| {
+                let result = caret.update_in(cx, |caret, window, cx| {
+                    if !window.is_window_active() || !focus.is_focused(window) {
+                        caret.stop();
+                        return None;
+                    }
                     let (visible, next) = caret.phase();
                     if visible != caret.visible {
                         caret.visible = visible;
@@ -89,10 +98,18 @@ impl Caret {
                         caret.timer = None;
                     }
                     next
-                }) else {
-                    break;
-                };
-                delay = next;
+                });
+                match result {
+                    Ok(Some(next)) => delay = next,
+                    Ok(None) => break,
+                    Err(_) if caret.upgrade().is_some() => {
+                        // Keep the pending tick at the configured blink cadence.
+                        // Recompute its phase after the native operation returns;
+                        // blur/release cancels this owned task in the meantime.
+                        delay = retry_delay;
+                    }
+                    Err(_) => break,
+                }
             }
         }));
     }
