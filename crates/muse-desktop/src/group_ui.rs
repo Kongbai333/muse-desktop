@@ -78,6 +78,19 @@ impl MuseWindow {
             destination,
             message: self.account_group_error.clone().unwrap_or_default(),
         });
+        // GPUI focus selects the text entity, but Windows may still deliver
+        // keyboard/IME messages to the page's child HWND. Return native focus
+        // before hiding the browser, as the account editor does.
+        if let Some(view) = self
+            .workspace
+            .active_browser_identity()
+            .and_then(|id| self.browsers.view(id.tab_id))
+            .filter(|_| !self.show_start_page)
+        {
+            let _ = view.focus_parent();
+        } else if let Some(canvas) = self.canvas.as_ref().filter(|_| self.canvas_open) {
+            let _ = canvas.view.focus_parent();
+        }
         self.clear_account_detail(cx);
         self.ensure_page_freeze();
         self.browsers

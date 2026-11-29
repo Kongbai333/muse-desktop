@@ -5,7 +5,7 @@ use serde::Deserialize;
 
 pub const INITIALIZATION: &str = include_str!("../../../assets/muse-observer.js");
 
-#[derive(Deserialize, serde::Serialize)]
+#[derive(Clone, Deserialize, serde::Serialize)]
 pub struct AvatarAnimation {
     pub frames: Vec<String>,
     pub frame_ms: u32,
@@ -37,7 +37,11 @@ pub struct PageSnapshot {
     #[serde(default)]
     pub avatar_png: Option<String>,
     #[serde(default)]
+    pub avatar_source: Option<String>,
+    #[serde(default)]
     pub plan_label: Option<String>,
+    #[serde(default)]
+    pub extra: Option<TimedExtraPayload>,
     #[serde(default)]
     pub invite: Option<InvitePayload>,
 }
@@ -108,6 +112,28 @@ pub struct ExtraPayload {
     total: Option<f64>,
     display_value: Option<String>,
 }
+#[derive(Deserialize)]
+pub struct TimedExtraPayload {
+    observed_at: u64,
+    #[serde(flatten)]
+    value: ExtraPayload,
+}
+impl TimedExtraPayload {
+    pub fn observation(&self, now: u64) -> Option<muse_core::ExtraQuotaObservation> {
+        if self.observed_at > now.saturating_add(30_000)
+            || now.saturating_sub(self.observed_at) >= 300_000
+        {
+            return None;
+        }
+        muse_core::ExtraQuotaObservation::new(
+            self.value.remaining,
+            self.value.total,
+            self.value.display_value.as_deref(),
+            self.observed_at,
+        )
+        .ok()
+    }
+}
 impl QuotaPayload {
     pub fn extra(&self, now: u64) -> Option<muse_core::ExtraQuotaObservation> {
         let (extra, observed_at) = match self {
@@ -171,8 +197,16 @@ pub fn decode(raw: &str) -> Option<PageSnapshot> {
 }
 
 pub fn script(force: bool) -> String {
+    script_with_avatar(force, None)
+}
+
+pub fn script_with_avatar(force: bool, retained_source: Option<&str>) -> String {
+    let source = retained_source.map_or_else(
+        || "undefined".to_owned(),
+        |source| serde_json::to_string(source).expect("avatar source string"),
+    );
     format!(
-        "(() => JSON.stringify(window.__museDesktopObserver?.snapshot({force}) ?? {{url:location.href,ready:false,quota:null,quota_status:'waiting'}}))()"
+        "(() => JSON.stringify(window.__museDesktopObserver?.snapshot({force},true,{source}) ?? {{url:location.href,ready:false,quota:null,quota_status:'waiting'}}))()"
     )
 }
 

@@ -79,6 +79,28 @@
     }
     return null;
   }
+  // The site may return a plan/topup without a usable subscription percentage.
+  // Each successful field remains independent of quota parsing and failures.
+  function parseCardResponse(text) {
+    const result={quota:parseResponse(text),plan:null,extra:null};
+    if(typeof text!=='string' || text.length>MAX_PAYLOAD)return result;
+    const visit=(node,depth=0)=>{
+      if(!node || typeof node!=='object' || depth>5)return;
+      const s=node.subscription && typeof node.subscription==='object'?node.subscription:node;
+      if(s.usage && typeof s.usage==='object' && ('subscriptionType' in s || 'subscription_type' in s || 'usageRowLabel' in s || 'usage_row_label' in s)){
+        const tier=s.tier?.name,type=s.subscriptionType ?? s.subscription_type;
+        if((typeof tier==='string' && tier.trim() && tier.length<=32 && !/[\u0000-\u001f]/.test(tier))
+          || (['FREE','PAID','COMPLIMENTARY'].includes(type) && !(s.subscriptionType!==undefined && s.subscription_type!==undefined && s.subscriptionType!==s.subscription_type)))result.plan=planLabel(s);
+        result.extra=parseExtra(s) || result.extra;
+      }
+      const children=Array.isArray(node)?node.slice(0,16):['subscription','data','result','value'].filter(k=>k in node).map(k=>node[k]);
+      for(const child of children)visit(child,depth+1);
+    };
+    try{visit(JSON.parse(text));}catch{
+      for(const line of text.split('\n').slice(0,100))if(/^[0-9a-f]{1,8}:(\{|\[)/i.test(line))try{visit(JSON.parse(line.slice(line.indexOf(':')+1)));}catch{}
+    }
+    return result;
+  }
   function discoverAction(source) {
     if (typeof source !== 'string' || source.length > 4000000) return null;
     const match=/createServerReference\)?\s*\(\s*["']([0-9a-f]{32,64})["'][^;]{0,500}?["']fetchSubscriptionAction["']/.exec(source);
@@ -112,7 +134,7 @@
     if(tier && tier.length<=32 && !/[\u0000-\u001f]/.test(tier))return tier;
     return ({FREE:'免费版',PAID:'订阅版',COMPLIMENTARY:'赠送版'})[s?.subscriptionType ?? s?.subscription_type] || '套餐';
   }
-  function captureAvatar(root){
+  function captureAvatar(root, selected){
     const selectors=[
       '[data-hatch-avatar-host]:not([data-hatch-avatar-host-hidden="true"]) video',
       '[data-hatch-avatar-host]:not([data-hatch-avatar-host-hidden="true"]) canvas',
@@ -136,8 +158,12 @@
           const context=canvas.getContext('2d');if(!context)continue;
           const edge=Math.min(width,height);
           context.drawImage(media,(width-edge)/2,(height-edge)/2,edge,edge,0,0,72,72);
+          // Canvas/video elements can be visible before any frame is painted.
+          // Do not persist that transparent placeholder as the account still.
+          const pixels=context.getImageData(0,0,72,72).data;
+          if(!pixels.some((value,index)=>index%4===3 && value!==0))continue;
           const data=canvas.toDataURL('image/png');
-          if(data.startsWith('data:image/png;base64,') && data.length<=48000)return data;
+          if(data.startsWith('data:image/png;base64,') && data.length<=48000){selected?.(media);return data;}
         }catch{}
       }
     }
@@ -213,15 +239,30 @@
     }
     return null;
   }
-  const api = {retryDelay,parseInviteResponse,parseSubscription,parseResponse,discoverAction,discoverPreload,trusted,contentReady,planLabel,captureAvatar,parseInvite};
+  const api = {retryDelay,parseInviteResponse,parseSubscription,parseResponse,parseCardResponse,discoverAction,discoverPreload,trusted,contentReady,planLabel,captureAvatar,parseInvite};
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   if (typeof window === 'undefined' || window !== window.top || window.__museDesktopObserver) return;
   const root=window;
   const nativeFetch=root.fetch.bind(root);
   let quota=null, action=null, busy=false, lastAttempt=0, scanned=0, lastCode='waiting';
   let nextAttempt=0, failures=0, activeController=null;
+  let documentRoute=location.href;
+  let cardPlan=null,cardExtra=null;
   let sessionEpoch=0, wasLoggedOut=false, avatar=null, avatarChecked=0;
   let avatarRecording=null;
+  const avatarDocument=root.crypto?.randomUUID?.() || String(Date.now());
+  let avatarRevision=0,avatarMedia=null,avatarMediaSource='';
+  function readAvatar(){
+    return captureAvatar(root,media=>{
+      // URLs stay inside the account page. Only this opaque revision crosses
+      // the native boundary; a replacement image/video cannot mix old frames.
+      const source=media.currentSrc || media.src || '';
+      if(media!==avatarMedia || source!==avatarMediaSource){
+        avatarMedia=media;avatarMediaSource=source;avatarRevision++;
+        stopAvatarRecording(true);
+      }
+    });
+  }
   let invite=null, inviteChecked=0, inviteBusy=false;
   let inviteNextAttempt=0, inviteLastAttempt=0, inviteFailures=0, inviteStatus='waiting', inviteController=null;
   function acceptInviteDom(found){
@@ -279,18 +320,39 @@
       if(!trusted(location.href) || wasLoggedOut || /\/(?:login|signin|sign-in)(?:\/|$)/i.test(location.pathname)){
         stopAvatarRecording(true);return;
       }
-      const frame=captureAvatar(root);
+      const frame=readAvatar();
+      if(frame)avatar=frame;
+      if(avatarRecording!==recording){recordAvatar();return;}
       recording.frames.push(frame || recording.frames[recording.frames.length-1]);
-      if(recording.frames.length>=48){recording.done=true;stopAvatarRecording();}
+      if(recording.frames.length>=48){
+        // A held poster at startup is not part of the subsequent animation.
+        // Keep the most recent still separately, including for static clips.
+        let lead=1;while(lead<recording.frames.length && recording.frames[lead]===recording.frames[0])lead++;
+        if(lead>1 && lead<recording.frames.length)recording.frames=recording.frames.slice(lead);
+        if(recording.frames.length===1)recording.frames.push(recording.frames[0]);
+        recording.done=true;stopAvatarRecording();
+      }
     },125);
   }
   let preload=null, settingsLoaded=false, moduleContext=null;
   const seenScripts=new Set();
-  const accept=(text,epoch=sessionEpoch) => {
-    if (epoch !== sessionEpoch || wasLoggedOut) return false;
-    const found=parseResponse(text);
-    if (found) { quota={...found,observed_at:Date.now()}; lastCode='ok'; }
-    return !!found;
+  function syncRoute(){
+    if(documentRoute===location.href)return;
+    documentRoute=location.href;sessionEpoch++;
+    activeController?.abort();activeController=null;busy=false;
+    inviteController?.abort();inviteController=null;inviteBusy=false;
+    quota=null;cardPlan=null;cardExtra=null;invite=null;avatar=null;stopAvatarRecording(true);
+    lastAttempt=0;nextAttempt=0;failures=0;lastCode='waiting';
+    inviteLastAttempt=0;inviteNextAttempt=0;inviteFailures=0;
+  }
+  const accept=(text,epoch=sessionEpoch,route=location.href) => {
+    if (epoch !== sessionEpoch || route!==location.href || wasLoggedOut) return false;
+    const found=parseCardResponse(text),observed_at=Date.now();
+    if(found.quota)quota={...found.quota,observed_at};
+    if(found.plan)cardPlan=found.plan;
+    if(found.extra)cardExtra={...found.extra,observed_at};
+    if(found.quota)lastCode='ok';else if(found.plan || found.extra)lastCode='partial';
+    return !!found.quota;
   };
   async function boundedText(response,limit=MAX_PAYLOAD) {
     const length=Number(response.headers.get('content-length'));
@@ -354,35 +416,56 @@
     settingsLoaded=true;
   }
   async function refresh(force=false) {
-    if (!trusted(location.href) || busy || (Date.now()<nextAttempt && !(force && lastCode==='auth_required' && Date.now()-lastAttempt>=30000)) || (!force && Date.now()-lastAttempt < 90000 && failures === 0)) return;
+    syncRoute();
+    const elapsed=Date.now()-lastAttempt;
+    // Automatic backoff must not swallow an explicit retry after recovery.
+    // Rate limits and authentication cooldowns remain authoritative; repeated
+    // clicks share the in-flight request and a minimum two-second interval.
+    const manual=force && elapsed>=2000 && lastCode!=='rate_limited'
+      && (lastCode!=='auth_required' || elapsed>=30000);
+    if (!trusted(location.href) || wasLoggedOut || busy || (Date.now()<nextAttempt && !manual)
+      || (force && !manual) || (!force && elapsed<90000 && failures===0)) return;
+    if(manual)failures=0;
     busy=true; lastAttempt=Date.now(); lastCode='syncing';
-    const epoch=sessionEpoch;
+    const epoch=sessionEpoch,route=location.href;
+    const current=()=>epoch===sessionEpoch && route===location.href && !wasLoggedOut;
     const controller=new AbortController(); activeController=controller;
     const timer=setTimeout(()=>controller.abort(),20000);
+    let retryAfter=0;
     try {
       if (!action) action=await discover(controller.signal);
       if (!action && preload !== null) {
         await loadObservedSettings(controller.signal);
         action=await discover(controller.signal);
       }
-      if(epoch !== sessionEpoch || wasLoggedOut)return;
+      if(!current())return;
       if (!action) { lastCode='not_found'; return; }
-      const response=await nativeFetch(location.href,{
+      const response=await nativeFetch(route,{
         method:'POST',credentials:'same-origin',signal:controller.signal,
         headers:{'Next-Action':action,'Accept':'text/x-component','Content-Type':'text/plain;charset=UTF-8'},
         body:'[{"includeAgreement":true}]',
       });
-      if (epoch !== sessionEpoch || wasLoggedOut) return;
+      if (!current()) return;
       if (response.status === 401 || response.status === 403) { lastCode='auth_required'; return; }
-      if (!response.ok) { lastCode=response.status===429?'rate_limited':'request_failed'; return; }
-      if (!accept(await boundedText(response),epoch) && epoch === sessionEpoch) lastCode='unrecognized';
-    } catch { if(epoch===sessionEpoch && !wasLoggedOut)lastCode='request_failed'; }
+      if (!response.ok) {
+        lastCode=response.status===429?'rate_limited':'request_failed';
+        if(response.status===429){
+          const raw=response.headers.get('retry-after');
+          retryAfter=/^\d+$/.test(raw||'')?Number(raw)*1000:Date.parse(raw)-Date.now();
+        }
+        return;
+      }
+      const text=await boundedText(response);
+      if(current() && !accept(text,epoch,route) && lastCode!=='partial')lastCode='unrecognized';
+    } catch { if(current())lastCode='request_failed'; }
     finally {
       clearTimeout(timer);
-      if(epoch===sessionEpoch){
+      if(current() && activeController===controller){
         busy=false; activeController=null;
         failures=lastCode==='ok'?0:Math.min(failures+1,3);
         nextAttempt=Date.now()+(lastCode==='ok'?2000:retryDelay(lastCode,failures));
+        if(lastCode==='rate_limited' && Number.isFinite(retryAfter))
+          nextAttempt=Date.now()+Math.min(3600000,Math.max(300000,retryAfter));
         // Discovery may have raced lazy loading. Retry cached static assets in
         // the next bounded cycle, never force on every native poll.
         if(!action && failures===3)seenScripts.clear();
@@ -391,8 +474,9 @@
   }
   if (trusted(location.href)) {
     root.fetch=function(...args) {
+      syncRoute();
       const pending=nativeFetch(...args);
-      const epoch=sessionEpoch;
+      const epoch=sessionEpoch,route=location.href;
       try {
         const input=args[0];
         const url=new URL(typeof input === 'string' ? input : input.url,location.href);
@@ -405,14 +489,14 @@
             const type=response.headers.get('content-type')||'';
             if(!response.ok || !/json|text\/x-component/.test(type))return;
             return boundedText(response.clone()).then(text=>{
-              if(epoch!==sessionEpoch || wasLoggedOut || !trusted(location.href))return;
+              if(epoch!==sessionEpoch || route!==location.href || wasLoggedOut || !trusted(location.href))return;
               const found=parseInviteResponse(text);if(found){invite={...found,observed_at:Date.now()};inviteStatus='ok';inviteFailures=0;inviteNextAttempt=Date.now()+300000;}
             });
           }).catch(()=>{});
         }
         if (url.origin === location.origin && (/\/api\/(?:subscription|usage|billing)(?:\/|$)/.test(url.pathname)
           || (action && headers.get('Next-Action') === action))) {
-          pending.then(response => boundedText(response.clone()).then(text=>accept(text,epoch))).catch(()=>{});
+          pending.then(response => response.ok ? boundedText(response.clone()).then(text=>accept(text,epoch,route)) : null).catch(()=>{});
         }
         if (url.origin === location.origin && /\/api\/(?:chat|messages)(?:\/|$)/.test(url.pathname)) {
           pending.then(()=>setTimeout(()=>refresh(true),8000)).catch(()=>{});
@@ -423,7 +507,8 @@
   }
   root.__museDesktopObserver={
     refreshInvite,
-    snapshot(force=false, showAvatar=true) {
+    snapshot(force=false, showAvatar=true, retainedAvatarSource) {
+      syncRoute();
       const ready=contentReady(root);
       const allowed=trusted(location.href);
       let loggedOut=false, authBlocked=false;
@@ -433,13 +518,13 @@
           || Array.from(document.querySelectorAll('input[type="' + String.fromCharCode(112,97,115,115,119,111,114,100) + '"]')).some(el=>visible(root,el));
         // A credential dialog can be re-authentication/settings, not logout.
         // Invalidate pending requests, but let the host retain its stale cache.
-        if (authBlocked && !wasLoggedOut) { sessionEpoch++;activeController?.abort();activeController=null;busy=false;inviteController?.abort();inviteController=null;inviteBusy=false; quota=null;avatar=null;invite=null;stopAvatarRecording(true); lastCode=loggedOut?'logged_out':'auth_required'; }
+        if (authBlocked && !wasLoggedOut) { sessionEpoch++;activeController?.abort();activeController=null;busy=false;inviteController?.abort();inviteController=null;inviteBusy=false; quota=null;cardPlan=null;cardExtra=null;avatar=null;invite=null;stopAvatarRecording(true); lastCode=loggedOut?'logged_out':'auth_required'; }
         if (!authBlocked && wasLoggedOut) { lastAttempt=0;nextAttempt=0;failures=0;inviteLastAttempt=0;inviteNextAttempt=0;inviteFailures=0; }
         wasLoggedOut=authBlocked;
         if(force && showAvatar)stopAvatarRecording(true);
         if (!authBlocked && ready) void refresh(force);
         if(showAvatar && !authBlocked && ready && (!avatar || force || Date.now()-avatarChecked>30000)){
-          avatarChecked=Date.now();avatar=captureAvatar(root) || avatar;
+          avatarChecked=Date.now();avatar=readAvatar() || avatar;
         }
         if(showAvatar && !authBlocked && ready)recordAvatar();
         if(!authBlocked && ready && Date.now()-inviteChecked>1000){
@@ -450,11 +535,18 @@
       }
       if(!allowed){stopAvatarRecording(true);inviteController?.abort();}
       let animation=null;
-      if(showAvatar && allowed && !loggedOut && avatarRecording?.done && !avatarRecording.sent){
+      const avatarSource=allowed && !loggedOut && avatar?avatarDocument+':'+avatarRevision:null;
+      // A live tab can become active again after another document replaced the
+      // account cache. Resend its bounded clip only when the host lacks this
+      // source; stable polls acknowledge it without quota force or re-recording.
+      const restoreClip=typeof retainedAvatarSource==='string' && retainedAvatarSource!==avatarSource;
+      if(showAvatar && allowed && !loggedOut && avatarRecording?.done && (!avatarRecording.sent || restoreClip)){
         animation={frames:avatarRecording.frames,frame_ms:avatarRecording.frame_ms};avatarRecording.sent=true;
       }
       return {url:location.href,ready,quota:allowed ? quota : null,
-        avatar_png:showAvatar && allowed && !loggedOut?avatar:null,plan_label:allowed && quota?quota.plan_label:null,
+        avatar_png:showAvatar && allowed && !loggedOut?avatar:null,plan_label:allowed && !loggedOut?cardPlan:null,
+        avatar_source:avatarSource,
+        extra:allowed && !loggedOut?cardExtra:null,
         avatar_animation:animation,
         invite:allowed && !loggedOut ? invite : null,
         quota_status:!allowed ? 'unsupported' : loggedOut ? 'logged_out' : authBlocked ? 'auth_required' : lastCode,

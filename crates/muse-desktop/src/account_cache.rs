@@ -21,6 +21,8 @@ struct CachedExtra {
     total: Option<f64>,
     label: String,
     observed_at: u64,
+    #[serde(default)]
+    field_times: [Option<u64>; 3],
 }
 
 /// Invite code and counts from the site's invite popover. Display data only.
@@ -147,10 +149,11 @@ pub fn restore(
             cached.insert(account.id);
         }
         if let Some(e) = value.extra
-            && let Ok(e) =
+            && let Ok(observation) =
                 ExtraQuotaObservation::new(e.remaining, e.total, Some(&e.label), e.observed_at)
         {
-            account.extra_quota = ExtraQuotaState::Known(e);
+            account.extra_quota =
+                ExtraQuotaState::Known(observation.with_field_times(e.field_times));
             cached.insert(account.id);
         }
     }
@@ -165,14 +168,15 @@ pub fn store(root: &Path, workspace: &Workspace, id: AccountId, plan: Option<&St
         QuotaState::Unlimited { observed_at } | QuotaState::StaleUnlimited { observed_at } => {
             (None, Some(*observed_at))
         }
-        _ => return,
+        _ => (None, None),
     };
     let extra = match &account.extra_quota {
         ExtraQuotaState::Known(e) | ExtraQuotaState::Stale(e) => Some(CachedExtra {
             remaining: e.remaining(),
             total: e.total(),
-            label: e.label(),
+            label: e.display_value().unwrap_or_default().to_owned(),
             observed_at: e.observed_at(),
+            field_times: e.field_times(),
         }),
         _ => None,
     };

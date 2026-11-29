@@ -17,6 +17,24 @@ struct Avatar {
     /// minimised and only runs while the pointer is over the account.
     frames: Vec<Arc<RenderImage>>,
     frame_ms: u32,
+    still: Arc<RenderImage>,
+    still_png: String,
+    source: Option<String>,
+    clip: crate::page_observer::AvatarAnimation,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedAvatar {
+    #[serde(default)]
+    schema: u8,
+    #[serde(default)]
+    still_png: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(flatten)]
+    clip: crate::page_observer::AvatarAnimation,
+}
+fn has_pixels(pixels: &image::RgbaImage) -> bool {
+    pixels.pixels().any(|pixel| pixel.0[3] != 0)
 }
 #[derive(Default)]
 pub struct AvatarCache(HashMap<AccountId, Avatar>, Option<PathBuf>);
@@ -67,57 +85,110 @@ impl AvatarCache {
             let path = directory.join(format!("{}-avatar.json", account.id));
             if std::fs::metadata(&path).is_ok_and(|m| m.len() <= 2_400_000)
                 && let Ok(bytes) = std::fs::read(path)
-                && let Ok(clip) =
-                    serde_json::from_slice::<crate::page_observer::AvatarAnimation>(&bytes)
+                && let Ok(saved) = serde_json::from_slice::<SavedAvatar>(&bytes)
             {
-                if clip.frames.len() == 1 {
-                    cache.update(account.id, &clip.frames[0]);
+                if saved.schema >= 2 {
+                    cache.update_animation_scoped(account.id, &saved.clip, saved.source.as_deref());
+                    if let Some(still) = saved.still_png.as_deref() {
+                        cache.update_scoped(account.id, still, saved.source.as_deref());
+                    }
                 } else {
-                    cache.update_animation(account.id, &clip);
+                    // Legacy clips may include a nontransparent loading poster
+                    // followed by a different avatar. Their source is unknown;
+                    // restore the last visible frame, then recapture animation.
+                    for frame in saved.clip.frames.iter().rev() {
+                        if cache.update(account.id, frame) {
+                            break;
+                        }
+                    }
                 }
             }
         }
         cache.1 = Some(directory);
         cache
     }
-    fn persist(&self, id: AccountId, clip: &crate::page_observer::AvatarAnimation) {
+    fn persist(&self, id: AccountId) {
         if let Some(root) = &self.1
-            && let Ok(bytes) = serde_json::to_vec(clip)
+            && let Some(avatar) = self.0.get(&id)
+            && let Ok(bytes) = serde_json::to_vec(&SavedAvatar {
+                schema: 2,
+                still_png: Some(avatar.still_png.clone()),
+                source: avatar.source.clone(),
+                clip: avatar.clip.clone(),
+            })
         {
             let _ = crate::account_cache::write(root, &format!("{id}-avatar.json"), &bytes);
         }
     }
     pub fn update(&mut self, id: AccountId, data: &str) -> bool {
+        self.update_scoped(id, data, None)
+    }
+    pub fn update_scoped(&mut self, id: AccountId, data: &str, source: Option<&str>) -> bool {
+        let source = source.filter(|s| {
+            s.len() <= 96
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b':')
+        });
         let key = signature(data);
         if self
             .0
             .get(&id)
-            .is_some_and(|a| a.signature == key || a.image.frame_count() > 1)
+            .is_some_and(|a| a.still_png == data && a.source.as_deref() == source)
         {
             return false;
         }
         let Some(pixels) = decode_frame(data) else {
             return false;
         };
-        let image = Arc::new(RenderImage::new(vec![image::Frame::new(center_square(
-            pixels,
-        ))]));
+        if !has_pixels(&pixels) {
+            return false;
+        }
+        // Static polls from the same clip must not stop its hover playback.
+        // A genuinely different still can replace an old cached animation.
+        let pixels = center_square(pixels);
+        if source.is_none()
+            && self.0.get(&id).is_some_and(|a| {
+                a.frames.len() > 1
+                    && a.frames
+                        .iter()
+                        .any(|frame| frame.as_bytes(0) == Some(pixels.as_raw().as_slice()))
+            })
+        {
+            return false;
+        }
+        let image = Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]));
+        if let Some(avatar) = self.0.get_mut(&id)
+            && source.is_some()
+            && avatar.source.as_deref() == source
+        {
+            avatar.still = image;
+            avatar.still_png = data.to_owned();
+            if avatar.frames.len() == 1 {
+                avatar.frames = vec![avatar.still.clone()];
+                avatar.image = avatar.still.clone();
+                avatar.clip.frames = vec![data.to_owned()];
+            }
+            self.persist(id);
+            return true;
+        }
+        let clip = crate::page_observer::AvatarAnimation {
+            frames: vec![data.to_owned()],
+            frame_ms: 125,
+        };
         self.0.insert(
             id,
             Avatar {
                 signature: key,
                 frames: vec![image.clone()],
+                still: image.clone(),
                 image,
                 frame_ms: 125,
+                still_png: data.to_owned(),
+                source: source.map(str::to_owned),
+                clip,
             },
         );
-        self.persist(
-            id,
-            &crate::page_observer::AvatarAnimation {
-                frames: vec![data.to_owned()],
-                frame_ms: 125,
-            },
-        );
+        self.persist(id);
         true
     }
     pub fn update_animation(
@@ -125,6 +196,26 @@ impl AvatarCache {
         id: AccountId,
         clip: &crate::page_observer::AvatarAnimation,
     ) -> bool {
+        self.update_animation_scoped(id, clip, None)
+    }
+    pub fn update_animation_scoped(
+        &mut self,
+        id: AccountId,
+        clip: &crate::page_observer::AvatarAnimation,
+        source: Option<&str>,
+    ) -> bool {
+        let source = source.filter(|s| {
+            s.len() <= 96
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b':')
+        });
+        if self
+            .0
+            .get(&id)
+            .is_some_and(|a| a.source.as_deref() != source && a.source.is_some())
+        {
+            return false;
+        }
         if !(2..=48).contains(&clip.frames.len()) || !(100..=250).contains(&clip.frame_ms) {
             return false;
         }
@@ -136,6 +227,7 @@ impl AvatarCache {
         let mut singles = Vec::with_capacity(clip.frames.len());
         let mut dimensions = None;
         let mut differs = false;
+        let mut last_data = None;
         for data in &clip.frames {
             let Some(pixels) = decode_frame(data) else {
                 return false;
@@ -145,6 +237,13 @@ impl AvatarCache {
             }
             dimensions = Some(pixels.dimensions());
             let pixels = center_square(pixels);
+            // A video/canvas may exist before it has painted its first frame.
+            // Recover existing clips too: only valid visible frames can become
+            // the non-hover still. Malformed PNGs still reject the whole clip.
+            if !has_pixels(&pixels) {
+                continue;
+            }
+            last_data = Some(data.clone());
             if let Some(first) = frames.first() {
                 let first: &image::Frame = first;
                 differs |= first.buffer() != &pixels;
@@ -159,6 +258,18 @@ impl AvatarCache {
                 image::Delay::from_numer_denom_ms(clip.frame_ms, 1),
             ));
         }
+        if frames.is_empty() {
+            return false;
+        }
+        // The snapshot's static sample may be newer than this completed clip
+        // (for example after returning to a live tab). Keep that same-source
+        // still instead of rewinding it to the clip's last recorded frame.
+        let (still, still_png) = self
+            .0
+            .get(&id)
+            .filter(|avatar| source.is_some() && avatar.source.as_deref() == source)
+            .map(|avatar| (avatar.still.clone(), avatar.still_png.clone()))
+            .unwrap_or_else(|| (singles.last().unwrap().clone(), last_data.unwrap()));
         if !differs {
             frames.truncate(1);
             singles.truncate(1);
@@ -170,13 +281,23 @@ impl AvatarCache {
                 image: Arc::new(RenderImage::new(frames)),
                 frames: singles,
                 frame_ms: clip.frame_ms,
+                still,
+                still_png,
+                source: source.map(str::to_owned),
+                clip: clip.clone(),
             },
         );
-        self.persist(id, clip);
+        self.persist(id);
         true
     }
     pub fn image(&self, id: AccountId) -> Option<Arc<RenderImage>> {
         self.0.get(&id).map(|a| a.image.clone())
+    }
+    pub fn still(&self, id: AccountId) -> Option<Arc<RenderImage>> {
+        self.0.get(&id).map(|a| a.still.clone())
+    }
+    pub fn source(&self, id: AccountId) -> Option<&str> {
+        self.0.get(&id)?.source.as_deref()
     }
     /// One still frame of the clip; `index` wraps around.
     pub fn frame(&self, id: AccountId, index: usize) -> Option<Arc<RenderImage>> {

@@ -970,10 +970,18 @@ impl MuseWindow {
                                 crate::account_cache::remove(&self.data_dir, identity.account_id);
                             } else {
                                 if let Some(data) = snapshot.avatar_png.as_deref() {
-                                    self.avatars.update(identity.account_id, data);
+                                    self.avatars.update_scoped(
+                                        identity.account_id,
+                                        data,
+                                        snapshot.avatar_source.as_deref(),
+                                    );
                                 }
                                 if let Some(clip) = snapshot.avatar_animation.as_ref() {
-                                    self.avatars.update_animation(identity.account_id, clip);
+                                    self.avatars.update_animation_scoped(
+                                        identity.account_id,
+                                        clip,
+                                        snapshot.avatar_source.as_deref(),
+                                    );
                                 }
                                 if let Some(label) =
                                     snapshot.plan_label.as_deref().filter(|label| {
@@ -1072,7 +1080,7 @@ impl MuseWindow {
                                                 "额度同步失败，可重试".into(),
                                             ))
                                         }
-                                        "not_found" | "unrecognized" => {
+                                        "not_found" | "unrecognized" | "partial" => {
                                             Some(muse_core::QuotaState::Unavailable(
                                                 "暂未读取到套餐额度".into(),
                                             ))
@@ -1093,6 +1101,7 @@ impl MuseWindow {
                                             | "rate_limited"
                                             | "not_found"
                                             | "unrecognized"
+                                            | "partial"
                                             | "logged_out"
                                     ) {
                                         self.refresh_accounts.remove(&identity.account_id);
@@ -1100,9 +1109,15 @@ impl MuseWindow {
                                 }
                             }
                             if let Some(extra) = snapshot
-                                .quota
+                                .extra
                                 .as_ref()
-                                .and_then(|q| q.extra(crate::page_observer::now_ms()))
+                                .and_then(|extra| extra.observation(crate::page_observer::now_ms()))
+                                .or_else(|| {
+                                    snapshot
+                                        .quota
+                                        .as_ref()
+                                        .and_then(|q| q.extra(crate::page_observer::now_ms()))
+                                })
                             {
                                 self.workspace
                                     .apply_extra_quota(identity, &snapshot.url, extra);
@@ -1212,11 +1227,18 @@ impl MuseWindow {
             .collect::<Vec<_>>();
         self.browsers.set_background(backgrounds.iter().copied());
         self.ensure_active(window);
-        for identity in backgrounds {
-            self.browsers.poll_page(identity);
-        }
-        if let Some(identity) = self.workspace.active_browser_identity() {
-            self.browsers.poll_page(identity);
+        for identity in backgrounds
+            .into_iter()
+            .chain(self.workspace.active_browser_identity())
+        {
+            // Only the account's current tab can update its avatar. Background
+            // jobs on another tab must not repeatedly resend an unaccepted clip.
+            let source = self
+                .workspace
+                .account(identity.account_id)
+                .filter(|account| account.active_tab_id() == identity.tab_id)
+                .map(|_| self.avatars.source(identity.account_id).unwrap_or(""));
+            self.browsers.poll_page_with_avatar(identity, source);
         }
         if self.smoke.is_none() {
             changed |= self.browsers.sleep_idle(SLEEP_AFTER_MS);

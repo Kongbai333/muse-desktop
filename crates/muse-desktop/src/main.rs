@@ -15,6 +15,7 @@ mod canvas_host;
 mod canvas_store;
 mod cookie_export;
 mod cookie_import;
+mod data_owner;
 mod diagnostics;
 mod import;
 mod input;
@@ -79,6 +80,14 @@ fn main() {
         data_dir
     } else {
         launch_directory.join(data_dir)
+    };
+    // Hold for the entire process, before any profile, proxy or workspace write.
+    let _data_owner = match data_owner::acquire(&data_dir) {
+        Ok(owner) => owner,
+        Err(message) => {
+            data_owner::show(&data_dir, message);
+            return;
+        }
     };
     let _proxy_trace = proxy_trace::start(
         &data_dir,
