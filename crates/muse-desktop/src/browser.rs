@@ -1040,6 +1040,14 @@ impl BrowserPool {
     }
 
     pub fn poll_page(&mut self, identity: BrowserIdentity) {
+        self.poll_page_with_avatar(identity, None);
+    }
+
+    pub fn poll_page_with_avatar(
+        &mut self,
+        identity: BrowserIdentity,
+        retained_source: Option<&str>,
+    ) {
         let Some(tab) = self
             .tabs
             .get(&identity.tab_id)
@@ -1099,13 +1107,16 @@ impl BrowserPool {
         let sender = self.sender.clone();
         if tab
             .view
-            .evaluate_script_with_callback(&page_observer::script(force), move |value| {
-                let _ = sender.send(BrowserMessage::Observation(
-                    identity,
-                    epoch,
-                    page_observer::decode(&value),
-                ));
-            })
+            .evaluate_script_with_callback(
+                &page_observer::script_with_avatar(force, retained_source),
+                move |value| {
+                    let _ = sender.send(BrowserMessage::Observation(
+                        identity,
+                        epoch,
+                        page_observer::decode(&value),
+                    ));
+                },
+            )
             .is_err()
         {
             tab.pending_probe.set(None);

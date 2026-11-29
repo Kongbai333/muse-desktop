@@ -1227,11 +1227,18 @@ impl MuseWindow {
             .collect::<Vec<_>>();
         self.browsers.set_background(backgrounds.iter().copied());
         self.ensure_active(window);
-        for identity in backgrounds {
-            self.browsers.poll_page(identity);
-        }
-        if let Some(identity) = self.workspace.active_browser_identity() {
-            self.browsers.poll_page(identity);
+        for identity in backgrounds
+            .into_iter()
+            .chain(self.workspace.active_browser_identity())
+        {
+            // Only the account's current tab can update its avatar. Background
+            // jobs on another tab must not repeatedly resend an unaccepted clip.
+            let source = self
+                .workspace
+                .account(identity.account_id)
+                .filter(|account| account.active_tab_id() == identity.tab_id)
+                .map(|_| self.avatars.source(identity.account_id).unwrap_or(""));
+            self.browsers.poll_page_with_avatar(identity, source);
         }
         if self.smoke.is_none() {
             changed |= self.browsers.sleep_idle(SLEEP_AFTER_MS);

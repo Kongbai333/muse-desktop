@@ -507,7 +507,7 @@
   }
   root.__museDesktopObserver={
     refreshInvite,
-    snapshot(force=false, showAvatar=true) {
+    snapshot(force=false, showAvatar=true, retainedAvatarSource) {
       syncRoute();
       const ready=contentReady(root);
       const allowed=trusted(location.href);
@@ -535,12 +535,17 @@
       }
       if(!allowed){stopAvatarRecording(true);inviteController?.abort();}
       let animation=null;
-      if(showAvatar && allowed && !loggedOut && avatarRecording?.done && !avatarRecording.sent){
+      const avatarSource=allowed && !loggedOut && avatar?avatarDocument+':'+avatarRevision:null;
+      // A live tab can become active again after another document replaced the
+      // account cache. Resend its bounded clip only when the host lacks this
+      // source; stable polls acknowledge it without quota force or re-recording.
+      const restoreClip=typeof retainedAvatarSource==='string' && retainedAvatarSource!==avatarSource;
+      if(showAvatar && allowed && !loggedOut && avatarRecording?.done && (!avatarRecording.sent || restoreClip)){
         animation={frames:avatarRecording.frames,frame_ms:avatarRecording.frame_ms};avatarRecording.sent=true;
       }
       return {url:location.href,ready,quota:allowed ? quota : null,
         avatar_png:showAvatar && allowed && !loggedOut?avatar:null,plan_label:allowed && !loggedOut?cardPlan:null,
-        avatar_source:allowed && !loggedOut && avatar?avatarDocument+':'+avatarRevision:null,
+        avatar_source:avatarSource,
         extra:allowed && !loggedOut?cardExtra:null,
         avatar_animation:animation,
         invite:allowed && !loggedOut ? invite : null,

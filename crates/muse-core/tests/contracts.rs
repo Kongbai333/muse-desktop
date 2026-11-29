@@ -150,11 +150,17 @@ fn extra_pool_observations_are_account_scoped_ordered_and_cleared_on_logout() {
         "https://muse.ai/",
         QuotaObservation::new(30., 100., "%", 6000, None).unwrap(),
     );
-    assert!(!workspace.apply_extra_quota(
+    // Extra quota has its own last-success time (5000), independent of the
+    // newer subscription observation (6000). Only older extra replies reject.
+    assert!(workspace.apply_extra_quota(
         identity,
         "https://muse.ai/",
         ExtraQuotaObservation::new(Some(700.), None, None, 5500).unwrap()
     ));
+    assert_eq!(
+        workspace.account(first).unwrap().extra_quota.label(),
+        "剩余 700 / 1000"
+    );
     assert!(workspace.apply_quota_status(identity, "https://muse.ai/", QuotaState::LoggedOut));
     assert!(matches!(
         workspace.account(first).unwrap().extra_quota,

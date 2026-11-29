@@ -261,7 +261,15 @@ impl AvatarCache {
         if frames.is_empty() {
             return false;
         }
-        let still = singles.last().unwrap().clone();
+        // The snapshot's static sample may be newer than this completed clip
+        // (for example after returning to a live tab). Keep that same-source
+        // still instead of rewinding it to the clip's last recorded frame.
+        let (still, still_png) = self
+            .0
+            .get(&id)
+            .filter(|avatar| source.is_some() && avatar.source.as_deref() == source)
+            .map(|avatar| (avatar.still.clone(), avatar.still_png.clone()))
+            .unwrap_or_else(|| (singles.last().unwrap().clone(), last_data.unwrap()));
         if !differs {
             frames.truncate(1);
             singles.truncate(1);
@@ -274,7 +282,7 @@ impl AvatarCache {
                 frames: singles,
                 frame_ms: clip.frame_ms,
                 still,
-                still_png: last_data.unwrap(),
+                still_png,
                 source: source.map(str::to_owned),
                 clip: clip.clone(),
             },
@@ -287,6 +295,9 @@ impl AvatarCache {
     }
     pub fn still(&self, id: AccountId) -> Option<Arc<RenderImage>> {
         self.0.get(&id).map(|a| a.still.clone())
+    }
+    pub fn source(&self, id: AccountId) -> Option<&str> {
+        self.0.get(&id)?.source.as_deref()
     }
     /// One still frame of the clip; `index` wraps around.
     pub fn frame(&self, id: AccountId, index: usize) -> Option<Arc<RenderImage>> {

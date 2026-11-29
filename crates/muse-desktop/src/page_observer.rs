@@ -197,8 +197,16 @@ pub fn decode(raw: &str) -> Option<PageSnapshot> {
 }
 
 pub fn script(force: bool) -> String {
+    script_with_avatar(force, None)
+}
+
+pub fn script_with_avatar(force: bool, retained_source: Option<&str>) -> String {
+    let source = retained_source.map_or_else(
+        || "undefined".to_owned(),
+        |source| serde_json::to_string(source).expect("avatar source string"),
+    );
     format!(
-        "(() => JSON.stringify(window.__museDesktopObserver?.snapshot({force}) ?? {{url:location.href,ready:false,quota:null,quota_status:'waiting'}}))()"
+        "(() => JSON.stringify(window.__museDesktopObserver?.snapshot({force},true,{source}) ?? {{url:location.href,ready:false,quota:null,quota_status:'waiting'}}))()"
     )
 }
 
