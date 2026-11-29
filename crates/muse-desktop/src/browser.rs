@@ -672,17 +672,22 @@ impl BrowserPool {
                 .find(|t| t.identity.account_id == identity.account_id)
             {
                 builder = builder.with_environment(tab.view.environment());
-            } else if let Some(language) = locale.language.as_deref() {
-                builder = builder.with_environment(crate::browser_locale::environment(
-                    profile, language, &arguments,
-                )?);
             } else {
-                builder = builder.with_additional_browser_args(arguments);
+                builder = builder.with_environment(crate::browser_locale::environment(
+                    profile,
+                    locale.language.as_deref(),
+                    &arguments,
+                )?);
             }
         }
         let view = builder
             .build_as_child(window)
-            .map_err(|error| format!("浏览器创建失败，请检查 WebView2 Runtime：{error}"))?;
+            .map_err(|error| match error {
+                wry::Error::WebView2Error(webview2_com::Error::WindowsError(error)) => {
+                    crate::data_owner::browser_error("控件创建", error)
+                }
+                _ => "浏览器控件创建失败，请重试并检查资料目录权限。".to_owned(),
+            })?;
         #[cfg(target_os = "windows")]
         if let Some(route) = &route {
             route.install(&view, trace_context)?;
@@ -1174,7 +1179,7 @@ impl BrowserPool {
             self.last_active.set(None);
             let status = match snapshot.quota_status.as_str() {
                 "ok" | "waiting" | "syncing" | "not_found" | "request_failed" | "logged_out"
-                | "unrecognized" | "unsupported" | "auth_required" | "rate_limited" => {
+                | "unrecognized" | "unsupported" | "auth_required" | "rate_limited" | "partial" => {
                     snapshot.quota_status.clone()
                 }
                 _ => "unknown".into(),

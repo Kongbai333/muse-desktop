@@ -664,7 +664,7 @@ impl Workspace {
         &mut self,
         identity: BrowserIdentity,
         source_url: &str,
-        observation: QuotaObservation,
+        mut observation: QuotaObservation,
     ) -> bool {
         if !trusted_muse_url(source_url)
             || observation.validate().is_err()
@@ -683,6 +683,11 @@ impl Workspace {
                 .is_some_and(|time| observation.observed_at < time)
             {
                 return false;
+            }
+            if observation.resets_at.is_none()
+                && let QuotaState::Known(previous) | QuotaState::Stale(previous) = &account.quota
+            {
+                observation.resets_at = previous.resets_at;
             }
             account.quota = QuotaState::Known(observation);
             return true;
@@ -745,7 +750,7 @@ impl Workspace {
         &mut self,
         identity: BrowserIdentity,
         source_url: &str,
-        observation: ExtraQuotaObservation,
+        mut observation: ExtraQuotaObservation,
     ) -> bool {
         if !trusted_muse_url(source_url) || !self.contains_identity(identity) {
             return false;
@@ -759,15 +764,19 @@ impl Workspace {
         };
         if matches!(account.quota, QuotaState::LoggedOut)
             || account
-                .quota
-                .observed_at()
-                .is_some_and(|at| at > observation.observed_at())
-            || account
                 .extra_quota
                 .observed_at()
                 .is_some_and(|at| at >= observation.observed_at())
         {
             return false;
+        }
+        if let ExtraQuotaState::Known(previous) | ExtraQuotaState::Stale(previous) =
+            &account.extra_quota
+        {
+            observation = observation.merge(previous);
+            if &observation == previous {
+                return false;
+            }
         }
         account.extra_quota = ExtraQuotaState::Known(observation);
         true

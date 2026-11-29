@@ -5,7 +5,7 @@ use serde::Deserialize;
 
 pub const INITIALIZATION: &str = include_str!("../../../assets/muse-observer.js");
 
-#[derive(Deserialize, serde::Serialize)]
+#[derive(Clone, Deserialize, serde::Serialize)]
 pub struct AvatarAnimation {
     pub frames: Vec<String>,
     pub frame_ms: u32,
@@ -37,7 +37,11 @@ pub struct PageSnapshot {
     #[serde(default)]
     pub avatar_png: Option<String>,
     #[serde(default)]
+    pub avatar_source: Option<String>,
+    #[serde(default)]
     pub plan_label: Option<String>,
+    #[serde(default)]
+    pub extra: Option<TimedExtraPayload>,
     #[serde(default)]
     pub invite: Option<InvitePayload>,
 }
@@ -107,6 +111,28 @@ pub struct ExtraPayload {
     remaining: Option<f64>,
     total: Option<f64>,
     display_value: Option<String>,
+}
+#[derive(Deserialize)]
+pub struct TimedExtraPayload {
+    observed_at: u64,
+    #[serde(flatten)]
+    value: ExtraPayload,
+}
+impl TimedExtraPayload {
+    pub fn observation(&self, now: u64) -> Option<muse_core::ExtraQuotaObservation> {
+        if self.observed_at > now.saturating_add(30_000)
+            || now.saturating_sub(self.observed_at) >= 300_000
+        {
+            return None;
+        }
+        muse_core::ExtraQuotaObservation::new(
+            self.value.remaining,
+            self.value.total,
+            self.value.display_value.as_deref(),
+            self.observed_at,
+        )
+        .ok()
+    }
 }
 impl QuotaPayload {
     pub fn extra(&self, now: u64) -> Option<muse_core::ExtraQuotaObservation> {

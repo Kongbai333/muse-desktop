@@ -13,13 +13,15 @@ use wry::WebViewExtWindows;
 
 pub fn environment(
     profile: &Path,
-    language: &str,
+    language: Option<&str>,
     arguments: &str,
 ) -> Result<ICoreWebView2Environment, String> {
     let options = CoreWebView2EnvironmentOptions::default();
     let (tx, rx) = mpsc::channel();
     unsafe {
-        options.set_language(language.to_owned());
+        if let Some(language) = language {
+            options.set_language(language.to_owned());
+        }
         options.set_additional_browser_arguments(arguments.to_owned());
         CreateCoreWebView2EnvironmentWithOptions(
             PCWSTR::null(),
@@ -27,15 +29,16 @@ pub fn environment(
             &ICoreWebView2EnvironmentOptions::from(options),
             &CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
                 move |result, environment| {
-                    let _ = tx.send(result.is_ok().then_some(environment).flatten());
+                    let _ = tx.send(result.map(|_| environment));
                     Ok(())
                 },
             )),
         )
-        .map_err(|_| "无法准备浏览器语言设置；未打开账号页面")?;
+        .map_err(|error| crate::data_owner::browser_error("环境创建", error))?;
     }
     webview2_com::wait_with_pump(rx)
-        .map_err(|_| "浏览器语言设置未完成；未打开账号页面".to_owned())?
+        .map_err(|_| "浏览器环境创建未完成；请重试".to_owned())?
+        .map_err(|error| crate::data_owner::browser_error("环境创建回调", error))?
         .ok_or_else(|| "无法应用浏览器语言；请等待此账号浏览器退出后重试".to_owned())
 }
 

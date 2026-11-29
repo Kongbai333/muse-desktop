@@ -43,7 +43,7 @@ test('avatar capture uses only explicit account media and produces a bounded fra
   let calls=0;
   const root={getComputedStyle:()=>({display:'block',visibility:'visible',opacity:'1'}),document:{
     querySelectorAll:selector=>selector.includes('data-hatch-avatar-host')?[image]:[],
-    createElement:()=>({width:0,height:0,getContext:()=>({drawImage:()=>calls++}),toDataURL:()=> 'data:image/png;base64,AAAA'})}};
+    createElement:()=>({width:0,height:0,getContext:()=>({drawImage:()=>calls++,getImageData:()=>({data:Uint8Array.of(20,150,220,255)})}),toDataURL:()=> 'data:image/png;base64,AAAA'})}};
   assert.equal(adapter.captureAvatar(root),'data:image/png;base64,AAAA');assert.equal(calls,1);
   image.closest=()=>({});assert.equal(adapter.captureAvatar(root),null);
 });
@@ -59,7 +59,7 @@ test('avatar is retried promptly when account media loads after the ready docume
   const context={URL,Headers,AbortController,TextDecoder,Uint8Array,setTimeout,clearTimeout,
     location:new URL('https://muse.ai/'),
     document:{readyState:'complete',body:{innerText:'Ready app',querySelectorAll:()=>[]},querySelectorAll:selector=>loaded && selector.includes('data-hatch-avatar-host')?[media]:[],
-      createElement:()=>({getContext:()=>({drawImage:()=>{}}),toDataURL:()=> 'data:image/png;base64,AAAA'})},
+      createElement:()=>({getContext:()=>({drawImage:()=>{},getImageData:()=>({data:Uint8Array.of(20,150,220,255)})}),toDataURL:()=> 'data:image/png;base64,AAAA'})},
     fetch:async()=>{throw Error('unexpected request');},getComputedStyle:()=>({display:'block',visibility:'visible',opacity:'1'})};
   context.window=context;context.top=context;
   vm.runInNewContext(fs.readFileSync(require.resolve('../assets/muse-observer.js'),'utf8'),withBrowserEvents(context));
@@ -216,7 +216,7 @@ test('avatar clip records changing frames with a bounded local timer and clears 
     location:new URL('https://muse.ai/'),
     document:{readyState:'complete',body:{innerText:'Visible app',querySelectorAll:()=>[]},
       querySelectorAll:selector=>selector.includes('avatar-host]')?[media]:[],
-      createElement:()=>({getContext:()=>({drawImage(){}}),toDataURL:()=>`data:image/png;base64,${++frame}`})},
+      createElement:()=>({getContext:()=>({drawImage(){},getImageData:()=>({data:Uint8Array.of(20,150,220,255)})}),toDataURL:()=>`data:image/png;base64,${++frame}`})},
     fetch:async()=>{requests++;throw new Error('no network required for avatar');},
     getComputedStyle:()=>({display:'block',visibility:'visible',opacity:'1'})};
   context.window=context;context.top=context;
@@ -247,7 +247,7 @@ test('avatar recording stops when a document leaves the trusted Muse origin', ()
   const context={URL,Headers,AbortController,TextDecoder,Uint8Array,setTimeout,clearTimeout,
     setInterval:callback=>{tick=callback;return 1;},clearInterval:()=>{cleared=true;},location:new URL('https://muse.ai/'),
     document:{readyState:'complete',body:{innerText:'Visible app',querySelectorAll:()=>[]},querySelectorAll:s=>s.includes('avatar-host]')?[media]:[],
-      createElement:()=>({getContext:()=>({drawImage(){}}),toDataURL:()=>`data:image/png;base64,AA==`})},
+      createElement:()=>({getContext:()=>({drawImage(){},getImageData:()=>({data:Uint8Array.of(20,150,220,255)})}),toDataURL:()=>`data:image/png;base64,AA==`})},
     fetch:async()=>{throw new Error('no requests');},getComputedStyle:()=>({display:'block',visibility:'visible',opacity:'1'})};
   context.window=context;context.top=context;
   vm.runInNewContext(fs.readFileSync(require.resolve('../assets/muse-observer.js'),'utf8'),withBrowserEvents(context));

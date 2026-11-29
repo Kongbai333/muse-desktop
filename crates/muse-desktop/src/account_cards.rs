@@ -151,8 +151,8 @@ fn quota_meter(used: Option<f64>, height: f32, gap: f32) -> Div {
 fn account_row_summary(account: &muse_core::Account) -> Div {
     let (used, exhausted, status) = plan_usage(&account.quota);
     let label = match used {
-        Some(_) => format!("周额度已用 {status}"),
-        None => format!("周额度{status}"),
+        Some(_) => format!("已用 {status}"),
+        None => status,
     };
     let color = if exhausted {
         colors().danger
@@ -403,31 +403,24 @@ fn sidebar_nav(
     id: &'static str,
     icon: &'static str,
     label: &'static str,
-    trailing: Option<String>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     super::chrome::keyboard_control(div().id(id))
         .h(px(36.))
-        .px_3()
-        .flex_none()
+        .px(px(6.))
+        .flex_1()
+        .min_w_0()
         .flex()
         .items_center()
-        .gap_3()
+        .gap_2()
         .rounded_lg()
         .text_size(px(13.))
+        .whitespace_nowrap()
         .text_color(rgb(colors().secondary))
         .cursor_pointer()
         .hover(|s| s.bg(rgb(colors().fill_hover)))
         .child(glyph(icon, 16., colors().secondary))
         .child(label)
-        .when_some(trailing, |element, text| {
-            element.child(div().flex_1()).child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(rgb(colors().muted))
-                    .child(text),
-            )
-        })
         .on_click(on_click)
 }
 
@@ -761,7 +754,9 @@ impl MuseWindow {
                         .get()
                         .is_some_and(|bounds| bounds.contains(&window.mouse_position()))
                 {
-                    this.clear_account_detail(cx);
+                    // A different card may already be waiting for its 270 ms
+                    // open. Closing the old detail must not cancel that task.
+                    this.close_account_detail(cx);
                 }
             });
         }));
@@ -769,6 +764,10 @@ impl MuseWindow {
 
     pub(super) fn clear_account_detail(&mut self, cx: &mut Context<Self>) {
         self.detail_open_timer = None;
+        self.close_account_detail(cx);
+    }
+
+    fn close_account_detail(&mut self, cx: &mut Context<Self>) {
         self.detail_close_timer = None;
         self.detail_bounds.set(None);
         self.detail_occlusion.borrow_mut().clear();
@@ -1030,38 +1029,18 @@ impl MuseWindow {
                     .border_t_1()
                     .border_color(rgb(colors().line))
                     .flex()
-                    .flex_col()
                     .gap_1()
                     .child(sidebar_nav(
                         "sidebar-proxy-pool",
                         "shield-check",
                         "代理池",
-                        Some(format!(
-                            "{} 节点 · {} 手动",
-                            self.workspace
-                                .subscriptions
-                                .iter()
-                                .map(|sub| sub.nodes.len())
-                                .sum::<usize>(),
-                            self.workspace.proxy_profiles.len()
-                        )),
                         cx.listener(|this, _, window, cx| this.open_proxy_pool(window, cx)),
                     ))
                     .child(sidebar_nav(
                         "sidebar-updates",
                         "download",
                         "检查更新",
-                        None,
                         cx.listener(|this, _, window, cx| this.show_updates(window, cx)),
-                    ))
-                    .child(sidebar_nav(
-                        "sidebar-add-footer",
-                        "plus",
-                        "新增账号",
-                        None,
-                        cx.listener(|this, _, window, cx| {
-                            this.open_account_dialog(None, false, window, cx)
-                        }),
                     )),
             )
     }
@@ -1117,16 +1096,6 @@ impl MuseWindow {
                     .children(self.render_account_sections(true, cx)),
             )
             .child(self.new_group_button(cx))
-            .child(icon_button(
-                "compact-add",
-                "plus",
-                "新增账号",
-                true,
-                false,
-                cx.listener(|this, _, window, cx| {
-                    this.open_account_dialog(None, false, window, cx)
-                }),
-            ))
             .child(icon_button(
                 "compact-proxy-pool",
                 "shield-check",
@@ -1601,16 +1570,18 @@ impl MuseWindow {
         diameter: f32,
         selected: bool,
     ) -> Div {
-        // Still first frame by default; the clip plays only while the pointer is
-        // over this account's card, timed by the window's own clock.
-        let index = self
+        // The most recent still is independent of the hover playback index.
+        let image = self
             .avatar_hover
             .filter(|(hovered, _)| *hovered == account.id)
-            .map_or(0, |(_, started)| {
-                (started.elapsed().as_millis() / u128::from(self.avatars.frame_ms(account.id)))
-                    as usize
-            });
-        if let Some(image) = self.avatars.frame(account.id, index) {
+            .and_then(|(_, started)| {
+                let index = (started.elapsed().as_millis()
+                    / u128::from(self.avatars.frame_ms(account.id)))
+                    as usize;
+                self.avatars.frame(account.id, index)
+            })
+            .or_else(|| self.avatars.still(account.id));
+        if let Some(image) = image {
             div()
                 .size(px(diameter))
                 .flex_none()

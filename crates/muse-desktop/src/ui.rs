@@ -970,10 +970,18 @@ impl MuseWindow {
                                 crate::account_cache::remove(&self.data_dir, identity.account_id);
                             } else {
                                 if let Some(data) = snapshot.avatar_png.as_deref() {
-                                    self.avatars.update(identity.account_id, data);
+                                    self.avatars.update_scoped(
+                                        identity.account_id,
+                                        data,
+                                        snapshot.avatar_source.as_deref(),
+                                    );
                                 }
                                 if let Some(clip) = snapshot.avatar_animation.as_ref() {
-                                    self.avatars.update_animation(identity.account_id, clip);
+                                    self.avatars.update_animation_scoped(
+                                        identity.account_id,
+                                        clip,
+                                        snapshot.avatar_source.as_deref(),
+                                    );
                                 }
                                 if let Some(label) =
                                     snapshot.plan_label.as_deref().filter(|label| {
@@ -1072,7 +1080,7 @@ impl MuseWindow {
                                                 "额度同步失败，可重试".into(),
                                             ))
                                         }
-                                        "not_found" | "unrecognized" => {
+                                        "not_found" | "unrecognized" | "partial" => {
                                             Some(muse_core::QuotaState::Unavailable(
                                                 "暂未读取到套餐额度".into(),
                                             ))
@@ -1093,6 +1101,7 @@ impl MuseWindow {
                                             | "rate_limited"
                                             | "not_found"
                                             | "unrecognized"
+                                            | "partial"
                                             | "logged_out"
                                     ) {
                                         self.refresh_accounts.remove(&identity.account_id);
@@ -1100,9 +1109,15 @@ impl MuseWindow {
                                 }
                             }
                             if let Some(extra) = snapshot
-                                .quota
+                                .extra
                                 .as_ref()
-                                .and_then(|q| q.extra(crate::page_observer::now_ms()))
+                                .and_then(|extra| extra.observation(crate::page_observer::now_ms()))
+                                .or_else(|| {
+                                    snapshot
+                                        .quota
+                                        .as_ref()
+                                        .and_then(|q| q.extra(crate::page_observer::now_ms()))
+                                })
                             {
                                 self.workspace
                                     .apply_extra_quota(identity, &snapshot.url, extra);

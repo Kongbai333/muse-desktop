@@ -6,6 +6,7 @@ pub struct ExtraQuotaObservation {
     total: Option<f64>,
     display_value: Option<String>,
     observed_at: u64,
+    field_times: [Option<u64>; 3],
 }
 impl ExtraQuotaObservation {
     pub fn new(
@@ -33,11 +34,17 @@ impl ExtraQuotaObservation {
         {
             return Err("未读取到有效的额外额度".into());
         }
+        let field_times = [
+            remaining.map(|_| observed_at),
+            total.map(|_| observed_at),
+            display_value.as_ref().map(|_| observed_at),
+        ];
         Ok(Self {
             remaining,
             total,
             display_value,
             observed_at,
+            field_times,
         })
     }
     pub fn remaining(&self) -> Option<f64> {
@@ -49,8 +56,54 @@ impl ExtraQuotaObservation {
     pub fn observed_at(&self) -> u64 {
         self.observed_at
     }
+    pub fn display_value(&self) -> Option<&str> {
+        self.display_value.as_deref()
+    }
+    pub fn field_times(&self) -> [Option<u64>; 3] {
+        self.field_times
+    }
+    pub fn with_field_times(mut self, times: [Option<u64>; 3]) -> Self {
+        for (current, saved) in self.field_times.iter_mut().zip(times) {
+            if current.is_some() && saved.is_some_and(|at| at > 0 && at <= self.observed_at) {
+                *current = saved;
+            }
+        }
+        self
+    }
+    pub fn merge(mut self, previous: &Self) -> Self {
+        if self
+            .remaining
+            .or(previous.remaining)
+            .zip(self.total.or(previous.total))
+            .is_some_and(|(remaining, total)| remaining > total)
+        {
+            return previous.clone();
+        }
+        if self.remaining.is_none() {
+            self.remaining = previous.remaining;
+            self.field_times[0] = previous.field_times[0];
+        }
+        if self.total.is_none() {
+            self.total = previous.total;
+            self.field_times[1] = previous.field_times[1];
+        }
+        if self.display_value.is_none() {
+            self.display_value = previous.display_value.clone();
+            self.field_times[2] = previous.field_times[2];
+        }
+        self
+    }
+    fn oldest_at(&self) -> u64 {
+        self.field_times
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(self.observed_at)
+    }
     pub fn label(&self) -> String {
-        if let Some(value) = &self.display_value {
+        if let Some(value) = &self.display_value
+            && self.field_times[2] >= self.field_times[0]
+        {
             return value.clone();
         }
         match (self.remaining, self.total) {
@@ -79,7 +132,7 @@ impl ExtraQuotaState {
         match self {
             Self::Known(value)
                 if value.observed_at > now.saturating_add(30_000)
-                    || now.saturating_sub(value.observed_at) >= 300_000 =>
+                    || now.saturating_sub(value.oldest_at()) >= 300_000 =>
             {
                 Self::Stale(value)
             }
