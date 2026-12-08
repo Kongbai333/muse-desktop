@@ -1,4 +1,4 @@
-use super::chrome::glyph;
+use super::chrome::{glyph, keyboard_control};
 use super::studio_ui::{StudioPanel, mode_icon, ratio_label};
 use super::*;
 use crate::studio::{self, Mode};
@@ -197,7 +197,7 @@ impl MuseWindow {
                 .when(ready, |element| {
                     element
                         .cursor_pointer()
-                        .hover(|style| style.bg(rgb(tone(0x4C4D54, 0xFFFFFF))))
+                        .hover(|style| style.bg(rgb(colors().primary_hover)))
                         .on_click(cx.listener(|this, _, window, cx| this.submit_studio(window, cx)))
                 }),
         );
@@ -519,7 +519,7 @@ impl MuseWindow {
                                 .py_2()
                                 .text_size(px(12.))
                                 .text_color(rgb(colors().secondary))
-                                .child("还没有账号，先在左侧新增一个"),
+                                .child("还没有账号，请先在浏览器中添加"),
                         )
                     })
                     .children(accounts.iter().map(|account| {
@@ -676,8 +676,7 @@ impl MuseWindow {
 
 /// Toolbar pill in the composer. `open` marks the pill whose menu is showing.
 fn composer_pill(id: &'static str, open: bool, compact: bool) -> Stateful<Div> {
-    div()
-        .id(id)
+    keyboard_control(div().id(id))
         .h(px(30.))
         .px(px(if compact { 6. } else { 10. }))
         .flex_none()
@@ -729,8 +728,7 @@ fn menu_heading(label: &'static str) -> Div {
 }
 
 fn menu_row(id: SharedString, selected: bool) -> Stateful<Div> {
-    div()
-        .id(id)
+    keyboard_control(div().id(id))
         .h(px(32.))
         .flex_none()
         .px(px(10.))
@@ -783,8 +781,7 @@ fn mode_segment(
     compact: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    div()
-        .id(SharedString::from(format!("studio-segment-{}", mode.key())))
+    keyboard_control(div().id(SharedString::from(format!("studio-segment-{}", mode.key()))))
         .h(px(26.))
         .px_2()
         .flex_none()

@@ -197,6 +197,8 @@ impl Render for AccountHint {
 
 impl MuseWindow {
     pub(super) fn show_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.shell.page = crate::shell_state::Page::Studio;
+        self.canvas_open = false;
         self.capture_page_zoom();
         if !self.show_start_page {
             self.navigation_transition = crate::motion::TransitionState::entering();
@@ -208,9 +210,11 @@ impl MuseWindow {
         cx.notify();
     }
 
-    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sidebar.collapsed = !self.sidebar.collapsed;
-        self.persist_window();
+    pub(super) fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.shell.collapsed = !self.shell.collapsed;
+        if let Err(error) = self.shell.save(&self.data_dir) {
+            self.status = error;
+        }
         self.animate_chrome_layout(window, cx);
     }
 
@@ -288,83 +292,44 @@ impl MuseWindow {
                 .on_click(move |_, window, cx| action(window, cx))
                 .child(glyph(icon, 14., tone(0x47484F, 0xD4D4DC)))
         };
-        let left = self
-            .chrome_layout(window, Instant::now())
-            .sidebar_extent()
-            .max(48.);
-        crate::windows_caption::set_tabs_start(left);
+        crate::windows_caption::set_tabs_start(0.);
         crate::windows_caption::set_overlay(self.studio.viewer.is_some());
         div()
             .h(px(TITLEBAR))
             .flex_none()
             .flex()
             .items_center()
-            .bg(rgb(colors().surface))
+            .bg(rgb(colors().panel))
+            .border_b_1()
+            .border_color(rgb(colors().line))
             .child(
                 div()
-                    .w(px(left))
-                    .h_full()
+                    .w(px(48.))
                     .flex_none()
-                    .pl(px(10.))
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .overflow_hidden()
+                    .justify_center()
                     .child(icon_button(
                         "title-sidebar",
                         "layout-sidebar",
-                        if self.sidebar.collapsed {
-                            "展开账号栏"
+                        if self.shell.collapsed {
+                            "展开主导航"
                         } else {
-                            "收起账号栏"
+                            "收起主导航"
                         },
                         true,
-                        self.sidebar.collapsed,
+                        false,
                         cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)),
-                    ))
-                    .when(left >= 140., |element| {
-                        element
-                            .child(img("app/muse-256.png").size(px(21.)).flex_none())
-                            .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(colors().text))
-                                    .child("Muse"),
-                            )
-                    }),
+                    )),
             )
-            .when(!self.show_start_page, |element| {
-                element.child(self.render_tabs(cx))
-            })
-            .when(self.show_start_page, |element| {
-                element.children([(true, "画布"), (false, "工作室")].map(|(canvas, label)| {
-                    div()
-                        .id(if canvas {
-                            "workspace-canvas"
-                        } else {
-                            "workspace-studio"
-                        })
-                        .px_3()
-                        .py_1()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .text_size(px(12.))
-                        .text_color(rgb(if self.canvas_open == canvas {
-                            colors().text
-                        } else {
-                            colors().muted
-                        }))
-                        .when(self.canvas_open == canvas, |el| el.bg(rgb(colors().fill)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.canvas_open = canvas;
-                            this.sync_canvas(window);
-                            window.focus(&this.focus);
-                            cx.notify();
-                        }))
-                        .child(label)
-                }))
-            })
+            .child(img("app/muse-256.png").size(px(16.)).flex_none())
+            .child(
+                div()
+                    .ml_2()
+                    .text_size(px(11.))
+                    .text_color(rgb(colors().secondary))
+                    .child("Muse Desktop"),
+            )
             .child(
                 div()
                     .id("window-drag-region")
@@ -375,7 +340,10 @@ impl MuseWindow {
                     .child(
                         canvas(
                             |bounds, _, _| {
-                                crate::windows_caption::set_drag_start(f32::from(bounds.origin.x))
+                                crate::windows_caption::set_drag_start(48.);
+                                crate::windows_caption::set_drag_end(f32::from(
+                                    bounds.origin.x + bounds.size.width,
+                                ))
                             },
                             |_, _, _, _| {},
                         )
@@ -383,7 +351,6 @@ impl MuseWindow {
                         .inset_0(),
                     ),
             )
-            .child(self.render_theme_switch(cx))
             .child(control(
                 "window-minimize",
                 "window-minimize",
@@ -403,7 +370,7 @@ impl MuseWindow {
             .child(control("window-close", "x", true, |_, cx| cx.quit()))
     }
 
-    fn render_theme_switch(&self, cx: &Context<Self>) -> Stateful<Div> {
+    pub(super) fn render_theme_switch(&self, cx: &Context<Self>) -> Stateful<Div> {
         let option = |id: &'static str, label: &'static str, mode: Option<muse_core::ThemeMode>| {
             let selected =
                 mode == (!self.display.follow_system_theme).then_some(self.display.theme);
@@ -437,22 +404,14 @@ impl MuseWindow {
             .p(px(2.))
             .rounded_lg()
             .bg(rgb(colors().fill))
-            .child(
-                canvas(
-                    |bounds, _, _| crate::windows_caption::set_drag_end(f32::from(bounds.origin.x)),
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .inset_0(),
-            )
             .child(option(
                 "theme-light",
-                "白天",
+                "浅色",
                 Some(muse_core::ThemeMode::Light),
             ))
             .child(option(
                 "theme-dark",
-                "晚上",
+                "深色",
                 Some(muse_core::ThemeMode::Dark),
             ))
             .child(option("theme-system", "系统", None))
@@ -469,7 +428,7 @@ impl MuseWindow {
             } else {
                 colors().surface
             }))
-            .when(!self.sidebar.collapsed, |element| {
+            .when(!self.show_start_page, |element| {
                 element
                     .cursor_col_resize()
                     .hover(|s| s.bg(rgb(colors().track)))
@@ -497,13 +456,23 @@ impl MuseWindow {
             self.finish_sidebar_drag(window, cx);
             return;
         }
-        self.sidebar.resize(
-            f32::from(event.position.x) - crate::sidebar_state::DIVIDER / 2.,
-            f32::from(window.viewport_size().width),
-            self.inspector_open,
+        let layout = self.chrome_layout(window, Instant::now());
+        let maximum = (f32::from(window.viewport_size().width)
+            - layout.navigation_width
+            - layout.inspector_width
+            - crate::theme::MIN_BROWSER_WIDTH
+            - crate::sidebar_state::DIVIDER)
+            .clamp(212., 400.);
+        self.sidebar.width = (f32::from(event.position.x)
+            - layout.navigation_width
+            - crate::sidebar_state::DIVIDER / 2.)
+            .clamp(212., maximum);
+        self.shell.account_width = self.sidebar.width;
+        self.sidebar_motion.retarget(
+            self.sidebar.width + crate::sidebar_state::DIVIDER,
+            Instant::now(),
+            None,
         );
-        self.sidebar_motion
-            .retarget(self.sidebar.preferred_extent(), Instant::now(), None);
         self.browsers
             .sync_visibility(self.visible_browser_identity(), self.browser_bounds(window));
         cx.notify();
@@ -513,6 +482,9 @@ impl MuseWindow {
             self.sidebar_dragging = false;
             crate::windows_host::capture_pointer(window, false);
             self.persist_window();
+            if let Err(error) = self.shell.save(&self.data_dir) {
+                self.status = error;
+            }
             cx.notify();
         }
     }
@@ -530,7 +502,7 @@ impl MuseWindow {
                     .id(id)
                     .w(px(200.))
                     .min_w(px(96.))
-                    .h(px(32.))
+                    .h(px(30.))
                     .relative()
                     .flex()
                     .items_center()
@@ -627,7 +599,7 @@ impl MuseWindow {
             })
             .collect::<Vec<_>>();
         div()
-            .h(px(TITLEBAR))
+            .h(px(TABS))
             .min_w_0()
             .flex_shrink()
             .flex()
@@ -1397,6 +1369,7 @@ impl MuseWindow {
 
 impl Render for MuseWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.prepare_shell_motion(window, cx);
         self.prepare_account_rows(window, cx);
         if self.has_browser_overlay() || self.sidebar_dragging {
             self.clear_account_detail(cx);
@@ -1410,7 +1383,8 @@ impl Render for MuseWindow {
                 .duration(crate::motion::MotionKind::Layout),
         );
         let layout = self.chrome_layout(window, now);
-        let divider_width = (layout.sidebar_extent() - crate::sidebar_state::COMPACT)
+        let divider_width = layout
+            .sidebar_extent()
             .clamp(0., crate::sidebar_state::DIVIDER);
         if self.sidebar_motion.is_animating(now) || self.inspector_motion.is_animating(now) {
             window.request_animation_frame();
@@ -1439,19 +1413,16 @@ impl Render for MuseWindow {
         } else {
             self.status.clone()
         };
-        let details = self.render_account_detail(
-            layout.sidebar_extent() - divider_width,
-            window.viewport_size(),
-            cx,
-        );
+        let details =
+            self.render_account_detail(layout.left - divider_width, window.viewport_size(), cx);
         div()
-            .key_context(if self.updates.open {
-                "UpdateDialog"
-            } else if self.transfer_dialog.is_some() {
+            .key_context(if self.transfer_dialog.is_some() {
                 "TransferDialog"
             } else if self.group_dialog.is_some() {
                 "GroupDialog"
-            } else if self.account_dialog.is_some() && !self.proxy_drawer_visible() {
+            } else if self.account_dialog.is_some()
+                && (!self.proxy_drawer_visible() || self.embedded_pool())
+            {
                 "Muse AccountDialog"
             } else if self.cookie_dialog.is_some() {
                 "Muse CookieDialog"
@@ -1467,7 +1438,7 @@ impl Render for MuseWindow {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .font_family("Segoe UI Variable")
+            .font_family(crate::theme::UI_FONT)
             .text_size(px(13.))
             .text_color(rgb(colors().text))
             .bg(rgb(colors().panel))
@@ -1484,7 +1455,9 @@ impl Render for MuseWindow {
             .on_action(cx.listener(Self::copy_viewer_image))
             .on_action(cx.listener(Self::submit_address))
             .on_action(cx.listener(|this, _: &DismissStudioPanels, window, cx| {
-                if this.has_browser_overlay() {
+                if this.embedded_pool() {
+                    this.close_account_dialog(window, cx);
+                } else if this.has_browser_overlay() {
                     this.dismiss_browser_overlay(window, cx);
                 } else if this.account_detail.is_some() {
                     this.clear_account_detail(cx);
@@ -1505,6 +1478,10 @@ impl Render for MuseWindow {
                 }
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.shell_key(&event.keystroke, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.group_dialog.is_some() {
                     this.group_dialog_key(&event.keystroke, window, cx);
                 } else if event.keystroke.key == "tab"
@@ -1550,7 +1527,17 @@ impl Render for MuseWindow {
                     .min_h_0()
                     .overflow_hidden()
                     .flex()
-                    .child(self.render_account_cards(layout.sidebar_extent() - divider_width, cx))
+                    .child(self.render_shell_navigation(layout.navigation_width, cx))
+                    .when(layout.sidebar_extent() > 0.5, |element| {
+                        element.child(
+                            div()
+                                .w(px((layout.sidebar_extent() - divider_width).max(0.)))
+                                .h_full()
+                                .flex_none()
+                                .overflow_hidden()
+                                .child(self.render_account_cards(self.sidebar.width, cx)),
+                        )
+                    })
                     .when(divider_width > 0., |element| {
                         element.child(self.render_sidebar_divider(divider_width, cx))
                     })
@@ -1562,19 +1549,38 @@ impl Render for MuseWindow {
                             .flex()
                             .flex_col()
                             .when(!self.show_start_page, |element| {
-                                element.child(self.render_toolbar(window, cx))
+                                element
+                                    .child(self.render_tabs(cx))
+                                    .child(self.render_toolbar(window, cx))
                             })
-                            .when(self.show_start_page && !self.canvas_open, |element| {
-                                element.child(crate::motion::animate(
-                                    self.render_studio_home(layout.width, window, cx),
-                                    self.navigation_transition,
-                                    self.motion_policy,
-                                    crate::motion::MotionKind::Modal,
-                                    8.,
-                                ))
-                            })
+                            .when(
+                                self.shell_page() == crate::shell_state::Page::Studio,
+                                |element| {
+                                    element.child(crate::motion::animate(
+                                        self.render_studio_workspace(layout.width, window, cx),
+                                        self.navigation_transition,
+                                        self.motion_policy,
+                                        crate::motion::MotionKind::Modal,
+                                        8.,
+                                    ))
+                                },
+                            )
+                            .when(
+                                self.shell_page() == crate::shell_state::Page::Proxies,
+                                |element| {
+                                    element.child(crate::motion::animate(
+                                        div()
+                                            .size_full()
+                                            .child(self.render_embedded_pool(window, cx)),
+                                        self.navigation_transition,
+                                        self.motion_policy,
+                                        MotionKind::Modal,
+                                        6.,
+                                    ))
+                                },
+                            )
                             .when(self.show_start_page && self.canvas_open, |element| {
-                                element.child(div().flex_1().w_full().bg(rgb(colors().canvas)))
+                                element.child(self.render_canvas_workspace(layout.width, cx))
                             })
                             .when(!self.show_start_page, |element| {
                                 element.child(self.render_browser_fallback(cx))
@@ -1654,11 +1660,7 @@ impl Render for MuseWindow {
                             } else if self.show_start_page {
                                 format!(
                                     "{} · {} 个账号",
-                                    if self.canvas_open {
-                                        "画布"
-                                    } else {
-                                        "工作室"
-                                    },
+                                    self.shell_page().label(),
                                     self.workspace.accounts.len()
                                 )
                             } else if loading {
@@ -1685,14 +1687,15 @@ impl Render for MuseWindow {
                 self.account_dialog.is_some() && !self.proxy_drawer_visible(),
                 |element| element.child(self.render_account_dialog(window, cx)),
             )
+            .when(
+                self.pool_window.is_none() && self.embedded_pool(),
+                |element| element.children(self.render_pool_modal(window, cx)),
+            )
             .when(self.cookie_dialog.is_some(), |element| {
                 element.child(self.render_cookie_dialog(window, cx))
             })
             .when(self.transfer_dialog.is_some(), |element| {
                 element.child(self.render_transfer(window, cx))
-            })
-            .when(self.updates.open, |element| {
-                element.child(self.render_updates(cx))
             })
             .when(self.group_dialog.is_some(), |element| {
                 element.child(self.render_group_dialog(cx))

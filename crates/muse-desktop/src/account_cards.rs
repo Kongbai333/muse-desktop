@@ -1,7 +1,6 @@
 use super::chrome::{avatar, glyph, icon_button};
 use super::group_ui::GroupOperation;
 use super::*;
-use crate::account_groups::UNGROUPED;
 use gpui::MouseDownEvent;
 use std::{cell::Cell, rc::Rc};
 use uuid::Uuid;
@@ -10,6 +9,17 @@ use uuid::Uuid;
 enum SidebarItem {
     Account(AccountId),
     Group(Option<Uuid>),
+}
+
+pub(super) const ACCOUNT_ROW_HEIGHT: f32 = 88.;
+pub(super) const ACCOUNT_ROW_STRIDE: f32 = ACCOUNT_ROW_HEIGHT + 4.;
+const GROUP_HEADER_HEIGHT: f32 = 36.;
+
+pub(super) struct AccountSection<'a> {
+    pub id: Option<Uuid>,
+    pub name: &'a str,
+    pub collapsed: bool,
+    pub accounts: Vec<&'a muse_core::Account>,
 }
 
 struct DragPreview {
@@ -132,6 +142,7 @@ fn quota_meter(used: Option<f64>, height: f32, gap: f32) -> Div {
     div()
         .w_full()
         .h(px(height))
+        .flex_none()
         .flex()
         .gap(px(gap))
         .when_some(used, |meter, used| {
@@ -140,57 +151,16 @@ fn quota_meter(used: Option<f64>, height: f32, gap: f32) -> Div {
                 let color = if index < filled {
                     segment_color(index)
                 } else {
-                    tone(0xD5D6DC, 0x62636E)
+                    colors().track
                 };
-                div().flex_1().h_full().rounded(px(1.5)).bg(rgb(color))
+                div()
+                    .flex_1()
+                    .h(px(height))
+                    .min_h(px(height))
+                    .rounded(px(1.5))
+                    .bg(rgb(color))
             }))
         })
-}
-
-#[inline(never)]
-fn account_row_summary(account: &muse_core::Account) -> Div {
-    let (used, exhausted, status) = plan_usage(&account.quota);
-    let label = match used {
-        Some(_) => format!("已用 {status}"),
-        None => status,
-    };
-    let color = if exhausted {
-        colors().danger
-    } else if used.is_some() {
-        colors().blue
-    } else {
-        colors().secondary
-    };
-    div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .line_clamp(1)
-                        .text_ellipsis()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(account.name.clone()),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .whitespace_nowrap()
-                        .text_size(px(11.))
-                        .text_color(rgb(color))
-                        .child(label),
-                ),
-        )
-        .child(quota_meter(used, 7., 2.))
 }
 
 impl MuseWindow {
@@ -299,13 +269,36 @@ impl MuseWindow {
     fn render_account_row(
         &self,
         account: &muse_core::Account,
-        compact: bool,
+        _compact: bool,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let id = account.id;
         let active = !self.show_start_page && self.workspace.active_account_id() == Some(id);
         let anchor_y = Rc::new(Cell::new(px(0.)));
         let center_y = anchor_y.clone();
+        let (used, _, percent) = plan_usage(&account.quota);
+        let stale = self.cached_accounts.contains(&id)
+            || matches!(
+                account.quota,
+                muse_core::QuotaState::Stale(_) | muse_core::QuotaState::StaleUnlimited { .. }
+            );
+        let state = if matches!(account.quota, muse_core::QuotaState::LoggedOut) {
+            "待登录"
+        } else if self.browsers.account_sleeping(id) {
+            "休眠中"
+        } else if self.browsers.account_ready(id) {
+            "运行中"
+        } else if self.browsers.account_running(id) {
+            "启动中"
+        } else {
+            "未启动"
+        };
+        let plan = self
+            .plan_labels
+            .get(&id)
+            .map(|p| p.trim_start_matches("Muse").trim())
+            .unwrap_or("待同步");
+        let network = self.shell_account_route(account);
         let row = div()
             .id(id)
             .relative()
@@ -315,44 +308,104 @@ impl MuseWindow {
             .mx_2()
             .mb_1()
             .track_focus(&self.account_focus[&id])
-            .when(!active, |element| {
-                element.hover(|style| style.bg(rgb(colors().fill_hover)))
+            .when(!active, |e| e.hover(|s| s.bg(rgb(colors().fill_hover))))
+            .when(self.account_keyboard_focus == Some(id), |e| {
+                e.border_1().border_color(rgb(colors().blue))
             })
-            .when(active, |element| {
-                element
-                    .bg(rgb(colors().selected))
-                    .hover(|style| style.bg(rgb(tone(0xD8E3F5, 0x384862))))
-            })
-            .when(self.account_keyboard_focus == Some(id), |element| {
-                element.child(
-                    div()
-                        .absolute()
-                        .left(px(3.))
-                        .top(px(if compact { 15. } else { 21. }))
-                        .w(px(3.))
-                        .h(px(16.))
-                        .rounded_full()
-                        .bg(rgb(colors().blue)),
-                )
-            })
-            .when(compact, |element| {
-                element
-                    .h(px(44.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(self.account_avatar(account, 30., active))
-            })
-            .when(!compact, |element| {
-                element
-                    .px_3()
-                    .h(px(58.))
+            .h(px(ACCOUNT_ROW_HEIGHT))
+            .px(px(10.))
+            .py(px(8.))
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .child(
+                div()
+                    .h(px(36.))
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(self.account_avatar(account, 38., active))
-                    .child(account_row_summary(account))
-            })
+                    .child(self.account_avatar(account, 36., active))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .line_height(px(20.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate()
+                                    .text_color(rgb(if active {
+                                        colors().blue
+                                    } else {
+                                        colors().text
+                                    }))
+                                    .child(account.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .line_height(px(16.))
+                                    .text_color(rgb(colors().secondary))
+                                    .truncate()
+                                    .child(format!("{plan} · {network}")),
+                            ),
+                    )
+                    .child(icon_button(
+                        "account-row-menu",
+                        "dots",
+                        "账号操作与详情",
+                        true,
+                        false,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.show_account_menu(id, window.mouse_position(), window, cx);
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .h(px(18.))
+                    .line_height(px(18.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(12.))
+                    .child(
+                        div()
+                            .text_color(rgb(if used.is_some_and(|v| v >= 90.) {
+                                colors().attention
+                            } else {
+                                colors().secondary
+                            }))
+                            .child(if used.is_some() {
+                                format!(
+                                    "{} {percent}",
+                                    if stale {
+                                        "上次已用"
+                                    } else {
+                                        "本周已用"
+                                    }
+                                )
+                            } else {
+                                percent
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(if self.browsers.account_ready(id) {
+                                tone(0x208352, 0x71CE97)
+                            } else {
+                                colors().secondary
+                            }))
+                            .child(state),
+                    ),
+            )
+            .child(quota_meter(used, 4., 2.))
             .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
                 this.hover_account(id, *hovered, window, cx)
             }));
@@ -399,40 +452,11 @@ impl MuseWindow {
     }
 }
 
-fn sidebar_nav(
-    id: &'static str,
-    icon: &'static str,
-    label: &'static str,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    super::chrome::keyboard_control(div().id(id))
-        .h(px(36.))
-        .px(px(6.))
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .items_center()
-        .gap_2()
-        .rounded_lg()
-        .text_size(px(13.))
-        .whitespace_nowrap()
-        .text_color(rgb(colors().secondary))
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(colors().fill_hover)))
-        .child(glyph(icon, 16., colors().secondary))
-        .child(label)
-        .on_click(on_click)
-}
-
 impl MuseWindow {
     pub(super) fn render_account_cards(&self, width: f32, cx: &Context<Self>) -> Div {
         // Each sidebar variant renders in its own small stack frame. Debug builds on
         // Windows run GPUI on a 1 MB main-thread stack and builder chains are large.
-        if width < 200. {
-            self.render_compact_accounts(cx).w(px(width))
-        } else {
-            self.render_expanded_accounts(width, cx)
-        }
+        self.render_expanded_accounts(width, cx)
     }
 
     #[inline(never)]
@@ -961,57 +985,375 @@ impl MuseWindow {
         )
     }
 
+    /// 渲染、搜索、快捷键和选中背景共用分组顺序，避免各自计算位置。
+    pub(super) fn shell_account_sections(&self, cx: &App) -> Vec<AccountSection<'_>> {
+        let query = self.account_search.read(cx).text().trim().to_lowercase();
+        let ordered = self
+            .account_groups
+            .ordered_accounts(&self.workspace.accounts);
+        std::iter::once((
+            None,
+            crate::account_groups::UNGROUPED,
+            self.account_groups.ungrouped_collapsed,
+        ))
+        .chain(
+            self.account_groups
+                .groups
+                .iter()
+                .map(|group| (Some(group.id), group.name.as_str(), group.collapsed)),
+        )
+        .filter_map(|(id, name, collapsed)| {
+            let accounts = ordered
+                .iter()
+                .copied()
+                .filter(|account| {
+                    self.account_groups.membership(account.id) == id
+                        && (query.is_empty()
+                            || name.to_lowercase().contains(&query)
+                            || account.name.to_lowercase().contains(&query)
+                            || self
+                                .shell_account_route(account)
+                                .to_lowercase()
+                                .contains(&query))
+                })
+                .collect::<Vec<_>>();
+            // 搜索临时展开命中分组，清空搜索后恢复用户保存的收起状态。
+            if accounts.is_empty() && !query.is_empty() {
+                return None;
+            }
+            Some(AccountSection {
+                id,
+                name,
+                collapsed: collapsed && query.is_empty(),
+                accounts,
+            })
+        })
+        .collect()
+    }
+
+    pub(super) fn filtered_shell_accounts(&self, cx: &App) -> Vec<&muse_core::Account> {
+        self.shell_account_sections(cx)
+            .into_iter()
+            .filter(|section| !section.collapsed)
+            .flat_map(|section| section.accounts)
+            .collect()
+    }
+
+    fn section_body_height(&self, section: &AccountSection<'_>, now: Instant) -> f32 {
+        self.account_section_motion
+            .get(&section.id)
+            .map(|motion| motion.value_at(now))
+            .unwrap_or_else(|| {
+                if section.collapsed {
+                    0.
+                } else {
+                    section.accounts.len() as f32 * ACCOUNT_ROW_STRIDE
+                }
+            })
+    }
+
+    pub(super) fn shell_account_offset(
+        &self,
+        id: AccountId,
+        cx: &App,
+        now: Instant,
+    ) -> Option<f32> {
+        let mut offset = 0.;
+        for section in self.shell_account_sections(cx) {
+            offset += GROUP_HEADER_HEIGHT;
+            if !section.collapsed
+                && let Some(index) = section.accounts.iter().position(|account| account.id == id)
+            {
+                let row_top = index as f32 * ACCOUNT_ROW_STRIDE;
+                // 展开期间只在完整账号行出现后显示选中框，避免盖到下一组标题。
+                return (row_top + ACCOUNT_ROW_HEIGHT <= self.section_body_height(&section, now))
+                    .then_some(offset + row_top);
+            }
+            offset += self.section_body_height(&section, now);
+        }
+        None
+    }
+
+    pub(super) fn select_shell_account_number(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ordered = self
+            .account_groups
+            .ordered_accounts(&self.workspace.accounts);
+        let groups = &self.account_groups;
+        let ids = std::iter::once(None)
+            .chain(groups.groups.iter().map(|group| Some(group.id)))
+            .flat_map(|group| {
+                ordered
+                    .iter()
+                    .filter(move |account| groups.membership(account.id) == group)
+                    .map(|account| account.id)
+            })
+            .collect::<Vec<_>>();
+        let Some(id) = index
+            .checked_sub(1)
+            .and_then(|index| ids.get(index))
+            .copied()
+        else {
+            return;
+        };
+        self.account_search
+            .update(cx, |input, cx| input.set_text("", cx));
+        let group = self.account_groups.membership(id);
+        if let Err(error) = self.save_groups(|groups, _| {
+            let collapsed = group
+                .and_then(|id| groups.group(id))
+                .map_or(groups.ungrouped_collapsed, |group| group.collapsed);
+            if collapsed {
+                groups.toggle(group);
+            }
+            Ok(collapsed)
+        }) {
+            self.status = error;
+        }
+        // 快捷切换直接展开目标组，使目标账号立即进入视野。
+        self.account_section_motion.remove(&group);
+        self.select_account(id, window, cx);
+        if let Some(offset) = self.shell_account_offset(id, cx, Instant::now()) {
+            self.account_scroll.set_offset(point(px(0.), -px(offset)));
+        }
+    }
+
+    #[inline(never)]
+    fn render_account_section(
+        &self,
+        section: &AccountSection<'_>,
+        body_height: f32,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let id = section.id;
+        let title = section.name.to_owned();
+        let header =
+            super::chrome::keyboard_control(div().id(SharedString::from(format!("group-{id:?}"))))
+                .flex_1()
+                .min_w_0()
+                .h(px(30.))
+                .px_1()
+                .rounded_md()
+                .flex()
+                .items_center()
+                .gap_1()
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(colors().fill_hover)))
+                .child(glyph(
+                    if section.collapsed {
+                        "chevron-right"
+                    } else {
+                        "chevron-down"
+                    },
+                    14.,
+                    colors().secondary,
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .truncate()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(colors().secondary))
+                        .child(title.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(colors().secondary))
+                        .child(section.accounts.len().to_string()),
+                )
+                .tooltip(move |_, cx| cx.new(|_| super::chrome::AccountHint(title.clone())).into())
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_account_group(id, cx)))
+                .when_some(id, |element, id| {
+                    element.on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.open_group_dialog(GroupOperation::Name(Some(id)), window, cx);
+                        }),
+                    )
+                });
+        div()
+            .id(SharedString::from(format!("account-section-{id:?}")))
+            .flex_none()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(GROUP_HEADER_HEIGHT))
+                    .mx_3()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(self.sidebar_drag_target(
+                        header,
+                        SidebarItem::Group(id),
+                        section.name,
+                        Rc::new(Cell::new(px(0.))),
+                        cx,
+                    ))
+                    .when_some(id, |element, id| {
+                        element.child(icon_button(
+                            "edit-account-group",
+                            "pencil",
+                            "编辑分组",
+                            true,
+                            false,
+                            cx.listener(move |this, _, window, cx| {
+                                this.open_group_dialog(GroupOperation::Name(Some(id)), window, cx)
+                            }),
+                        ))
+                    }),
+            )
+            .child(
+                div()
+                    .h(px(body_height))
+                    .w_full()
+                    .flex_none()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .when(body_height > 0., |element| {
+                        element.children(
+                            section
+                                .accounts
+                                .iter()
+                                .map(|account| self.render_account_row(account, false, cx)),
+                        )
+                    }),
+            )
+    }
+
     #[inline(never)]
     fn render_expanded_accounts(&self, width: f32, cx: &Context<Self>) -> Div {
+        let sections = self.shell_account_sections(cx);
+        let now = Instant::now();
+        let mut list = div()
+            .relative()
+            .w_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .py_2();
+        if self.account_selection_ready {
+            list = list.child(
+                div()
+                    .absolute()
+                    .left(px(8.))
+                    .right(px(8.))
+                    .top(px(8. + self.account_selection.value_at(Instant::now())))
+                    .h(px(ACCOUNT_ROW_HEIGHT))
+                    .rounded_lg()
+                    .bg(rgb(colors().selected))
+                    .border_1()
+                    .border_color(rgb(tone(0xC8CCFF, 0x444A7C)))
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top(px(17.))
+                            .bottom(px(17.))
+                            .w(px(3.))
+                            .rounded_full()
+                            .bg(rgb(colors().blue)),
+                    ),
+            );
+        }
+        if sections.is_empty() {
+            list = list.child(
+                div()
+                    .p_5()
+                    .text_size(px(13.))
+                    .text_color(rgb(colors().secondary))
+                    .child("没有匹配的账号"),
+            );
+        }
+        list = list.children(sections.iter().map(|section| {
+            self.render_account_section(section, self.section_body_height(section, now), cx)
+        }));
         div()
             .w(px(width))
-            .flex_none()
             .h_full()
+            .flex_none()
             .overflow_hidden()
             .flex()
             .flex_col()
-            .on_mouse_move(
-                cx.listener(|this, _: &gpui::MouseMoveEvent, _, _| this.prefetch_page_snapshot()),
-            )
-            .bg(rgb(colors().surface))
+            .bg(rgb(colors().panel))
             .border_r_1()
             .border_color(rgb(colors().line))
-            .child(div().pt_2().child(self.render_home_card(false, cx)))
+            .on_mouse_move(
+                cx.listener(|this, _: &MouseMoveEvent, _, _| this.prefetch_page_snapshot()),
+            )
             .child(
                 div()
+                    .p_3()
                     .flex_none()
-                    .pl_4()
-                    .pr_2()
-                    .pt_4()
-                    .pb_1()
                     .flex()
-                    .items_center()
-                    .gap_2()
+                    .flex_col()
+                    .gap(px(10.))
+                    .border_b_1()
+                    .border_color(rgb(colors().line))
                     .child(
                         div()
-                            .text_size(px(crate::theme::SECTION))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(colors().text))
-                            .child("账号"),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("账号"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(colors().muted))
+                                    .child(self.workspace.accounts.len().to_string()),
+                            )
+                            .child(div().flex_1())
+                            .child(self.new_group_button(cx))
+                            .child(icon_button(
+                                "accounts-import",
+                                "download",
+                                "导入加密账号包",
+                                true,
+                                false,
+                                cx.listener(|this, _, window, cx| {
+                                    if let Some(id) = this.workspace.active_account_id() {
+                                        this.open_transfer(false, id, window, cx)
+                                    }
+                                }),
+                            ))
+                            .child(icon_button(
+                                "accounts-add",
+                                "plus",
+                                "新增账号",
+                                true,
+                                false,
+                                cx.listener(|this, _, window, cx| {
+                                    this.open_account_dialog(None, false, window, cx)
+                                }),
+                            )),
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
-                            .text_color(rgb(colors().muted))
-                            .child(self.workspace.accounts.len().to_string()),
-                    )
-                    .child(div().flex_1())
-                    .child(self.new_group_button(cx))
-                    .child(icon_button(
-                        "sidebar-add",
-                        "plus",
-                        "新增账号",
-                        true,
-                        false,
-                        cx.listener(|this, _, window, cx| {
-                            this.open_account_dialog(None, false, window, cx)
-                        }),
-                    )),
+                            .h(px(34.))
+                            .px_2()
+                            .rounded_md()
+                            .bg(rgb(colors().fill))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(glyph("search", 14., colors().muted))
+                            .child(div().flex_1().min_w_0().child(self.account_search.clone())),
+                    ),
             )
             .child(
                 div()
@@ -1019,101 +1361,10 @@ impl MuseWindow {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .pb_2()
-                    .children(self.render_account_sections(false, cx)),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .p_2()
-                    .border_t_1()
-                    .border_color(rgb(colors().line))
-                    .flex()
-                    .gap_1()
-                    .child(sidebar_nav(
-                        "sidebar-proxy-pool",
-                        "shield-check",
-                        "代理池",
-                        cx.listener(|this, _, window, cx| this.open_proxy_pool(window, cx)),
-                    ))
-                    .child(sidebar_nav(
-                        "sidebar-updates",
-                        "download",
-                        "检查更新",
-                        cx.listener(|this, _, window, cx| this.show_updates(window, cx)),
-                    )),
+                    .track_scroll(&self.account_scroll)
+                    .child(list),
             )
     }
-    /// White selected-card surface. It fades and rises in whenever the selection
-    /// moves, so switching accounts or returning to the studio is not an abrupt cut.
-    fn selection_layer(&self, id: SharedString) -> AnyElement {
-        crate::motion::animate(
-            div()
-                .id(id)
-                .absolute()
-                .inset_0()
-                .rounded_lg()
-                .border_1()
-                .border_color(rgb(tone(0xE4E4E7, 0x3F3F46)))
-                .bg(rgb(colors().panel))
-                .shadow_sm(),
-            self.navigation_transition,
-            self.motion_policy,
-            crate::motion::MotionKind::Modal,
-            3.,
-        )
-    }
-
-    #[inline(never)]
-    fn render_compact_accounts(&self, cx: &Context<Self>) -> Div {
-        div()
-            .w(px(crate::sidebar_state::COMPACT))
-            .flex_none()
-            .h_full()
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap_2()
-            .py_2()
-            .on_mouse_move(
-                cx.listener(|this, _: &gpui::MouseMoveEvent, _, _| this.prefetch_page_snapshot()),
-            )
-            .bg(rgb(colors().surface))
-            .border_r_1()
-            .border_color(rgb(colors().line))
-            .child(self.render_home_card(true, cx))
-            .child(div().w(px(28.)).h(px(1.)).bg(rgb(colors().line)))
-            .child(
-                div()
-                    .id("compact-scroll")
-                    .w_full()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .children(self.render_account_sections(true, cx)),
-            )
-            .child(self.new_group_button(cx))
-            .child(icon_button(
-                "compact-proxy-pool",
-                "shield-check",
-                "代理池",
-                true,
-                false,
-                cx.listener(|this, _, window, cx| this.open_proxy_pool(window, cx)),
-            ))
-            .child(icon_button(
-                "compact-updates",
-                "download",
-                "检查更新",
-                true,
-                false,
-                cx.listener(|this, _, window, cx| this.show_updates(window, cx)),
-            ))
-    }
-
     fn new_group_button(&self, cx: &Context<Self>) -> Stateful<Div> {
         icon_button(
             "sidebar-new-group",
@@ -1127,199 +1378,6 @@ impl MuseWindow {
         )
     }
 
-    fn render_account_sections(&self, compact: bool, cx: &Context<Self>) -> Vec<AnyElement> {
-        let mut accounts_by_group: HashMap<Option<Uuid>, Vec<&muse_core::Account>> = HashMap::new();
-        for account in self
-            .account_groups
-            .ordered_accounts(&self.workspace.accounts)
-        {
-            accounts_by_group
-                .entry(self.account_groups.membership(account.id))
-                .or_default()
-                .push(account);
-        }
-        std::iter::once((None, UNGROUPED, self.account_groups.ungrouped_collapsed))
-            .chain(
-                self.account_groups
-                    .groups
-                    .iter()
-                    .map(|group| (Some(group.id), group.name.as_str(), group.collapsed)),
-            )
-            .map(|(id, name, collapsed)| {
-                let accounts = accounts_by_group.remove(&id).unwrap_or_default();
-                self.render_account_section(id, name, collapsed, &accounts, compact, cx)
-                    .into_any_element()
-            })
-            .collect()
-    }
-
-    #[inline(never)]
-    fn render_account_section(
-        &self,
-        id: Option<Uuid>,
-        name: &str,
-        collapsed: bool,
-        accounts: &[&muse_core::Account],
-        compact: bool,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let title = name.to_owned();
-        let header = div()
-            .id(SharedString::from(id.map_or_else(
-                || "group-ungrouped".to_owned(),
-                |id| format!("group-{id}"),
-            )))
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .items_center()
-            .gap_1()
-            .px_1()
-            .py_1()
-            .rounded_md()
-            .cursor_pointer()
-            .hover(|style| style.bg(rgb(colors().fill_hover)))
-            .child(glyph(
-                if collapsed {
-                    "chevron-right"
-                } else {
-                    "chevron-down"
-                },
-                12.,
-                colors().muted,
-            ))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(colors().secondary))
-                    .child(name.to_owned()),
-            )
-            .when(!compact, |element| {
-                element.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(rgb(colors().muted))
-                        .child(accounts.len().to_string()),
-                )
-            })
-            .tooltip(move |_, cx| cx.new(|_| super::chrome::AccountHint(title.clone())).into())
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_account_group(id, cx)))
-            .when_some(id, |element, id| {
-                element.on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, _, window, cx| {
-                        this.open_group_dialog(GroupOperation::Name(Some(id)), window, cx);
-                        cx.stop_propagation();
-                    }),
-                )
-            });
-        div()
-            .id(SharedString::from(id.map_or_else(
-                || "ungrouped-section".to_owned(),
-                |id| format!("section-{id}"),
-            )))
-            .flex()
-            .flex_col()
-            .mb_1()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .when(compact, |element| element.mx_1())
-                    .when(!compact, |element| element.mx_3())
-                    .child(self.sidebar_drag_target(
-                        header,
-                        SidebarItem::Group(id),
-                        name,
-                        Rc::new(Cell::new(px(0.))),
-                        cx,
-                    ))
-                    .when_some(id.filter(|_| !compact), |element, id| {
-                        element.child(icon_button(
-                            "edit-group",
-                            "pencil",
-                            "编辑分组",
-                            true,
-                            false,
-                            cx.listener(move |this, _, window, cx| {
-                                this.open_group_dialog(GroupOperation::Name(Some(id)), window, cx)
-                            }),
-                        ))
-                    }),
-            )
-            .when(!collapsed, |element| {
-                element.children(
-                    accounts
-                        .iter()
-                        .map(|account| self.render_account_row(account, compact, cx)),
-                )
-            })
-    }
-    #[inline(never)]
-    fn render_home_card(&self, compact: bool, cx: &Context<Self>) -> Stateful<Div> {
-        let active = self.show_start_page;
-        let card = div()
-            .id("sidebar-home")
-            .relative()
-            .flex_none()
-            .rounded_lg()
-            .flex()
-            .items_center()
-            .gap_3()
-            .cursor_pointer()
-            .when(!active, |element| {
-                element.hover(|s| s.bg(rgb(colors().fill_hover)))
-            })
-            .when(active, |element| {
-                element.child(self.selection_layer("home-selection".into()))
-            })
-            .child(glyph(
-                "home",
-                17.,
-                if active {
-                    colors().text
-                } else {
-                    colors().secondary
-                },
-            ))
-            .on_click(cx.listener(|this, _, window, cx| this.show_workspace(window, cx)));
-        if compact {
-            card.size(px(48.)).justify_center()
-        } else {
-            card.mx_2()
-                .h(px(40.))
-                .px_3()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(13.))
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(rgb(if active {
-                            colors().text
-                        } else {
-                            colors().secondary
-                        }))
-                        .child("工作室"),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(px(11.))
-                        .text_color(rgb(colors().muted))
-                        .child("图片 · 视频"),
-                )
-        }
-    }
     pub(super) fn clear_untethered_account_detail(
         &mut self,
         window: &Window,

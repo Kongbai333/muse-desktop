@@ -1,14 +1,18 @@
 //! Shared visual tokens and the single source of truth for native-view geometry.
 
-pub const TITLEBAR: f32 = 40.0;
+// 中文界面指定同一套原生字体，避免小字号混用拉丁字体与系统回退字体。
+pub const UI_FONT: &str = "Microsoft YaHei UI";
+pub const TITLEBAR: f32 = 36.0;
+pub const NAVIGATION: f32 = 160.0;
+pub const NAVIGATION_COMPACT: f32 = 64.0;
 pub const RAIL: f32 = 0.0;
 pub const SIDEBAR: f32 = 380.0;
 pub const INSPECTOR: f32 = 264.0;
 /// Proxy pool side sheet. The page shrinks beside it instead of being hidden.
 pub const DRAWER: f32 = 360.0;
 // Tabs share the title bar row; kept as a named term of the geometry.
-pub const TABS: f32 = 0.0;
-pub const TOOLBAR: f32 = 44.0;
+pub const TABS: f32 = 34.0;
+pub const TOOLBAR: f32 = 38.0;
 pub const STATUS: f32 = 24.0;
 pub const MIN_BROWSER_WIDTH: f32 = 360.0;
 pub const HEADING: f32 = 20.;
@@ -16,11 +20,67 @@ pub const SECTION: f32 = 15.;
 pub const CAPTION: f32 = 12.;
 
 use muse_core::ThemeMode;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 // Rendering, hover callbacks and separately rendered input/tooltip entities all
 // resolve the same palette. Media pixels and viewer overlays remain untouched.
 static DARK: AtomicBool = AtomicBool::new(false);
+static THEME_MOTION: Mutex<Option<ThemeMotion>> = Mutex::new(None);
+
+#[derive(Clone, Copy)]
+struct ThemeMotion {
+    from: f32,
+    to: f32,
+    started: Instant,
+    duration: Duration,
+}
+impl ThemeMotion {
+    fn value(self, now: Instant) -> f32 {
+        let progress = (now.saturating_duration_since(self.started).as_secs_f32()
+            / self.duration.as_secs_f32())
+        .clamp(0., 1.);
+        self.from + (self.to - self.from) * (1. - (1. - progress).powi(3))
+    }
+}
+fn theme_amount() -> f32 {
+    THEME_MOTION
+        .lock()
+        .ok()
+        .and_then(|value| *value)
+        .map(|motion| motion.value(Instant::now()))
+        .unwrap_or(if DARK.load(Ordering::Relaxed) { 1. } else { 0. })
+}
+fn blend(light: u32, dark: u32, amount: f32) -> u32 {
+    let channel = |shift: u32| {
+        let a = ((light >> shift) & 255) as f32;
+        let b = ((dark >> shift) & 255) as f32;
+        ((a + (b - a) * amount).round() as u32) << shift
+    };
+    channel(16) | channel(8) | channel(0)
+}
+pub fn animate_mode(mode: ThemeMode, duration: Option<Duration>) {
+    let from = theme_amount();
+    DARK.store(mode == ThemeMode::Dark, Ordering::Relaxed);
+    if let Ok(mut transition) = THEME_MOTION.lock() {
+        *transition = duration
+            .filter(|d| !d.is_zero())
+            .map(|duration| ThemeMotion {
+                from,
+                to: if mode == ThemeMode::Dark { 1. } else { 0. },
+                started: Instant::now(),
+                duration,
+            });
+    }
+}
+pub fn theme_animating() -> bool {
+    THEME_MOTION
+        .lock()
+        .ok()
+        .and_then(|value| *value)
+        .is_some_and(|motion| Instant::now() < motion.started + motion.duration)
+}
 
 #[derive(Clone, Copy)]
 pub struct Palette {
@@ -47,71 +107,90 @@ pub struct Palette {
 pub const fn palette_for(mode: ThemeMode) -> Palette {
     match mode {
         ThemeMode::Light => Palette {
-            canvas: 0xFFFFFF,
+            canvas: 0xF7F8FA,
             panel: 0xFFFFFF,
-            surface: 0xF7F7F8,
-            line: 0xECECEF,
-            text: 0x18181B,
-            secondary: 0x595B64,
-            blue: 0x2257BE,
-            primary: 0x245BC4,
-            primary_hover: 0x194DAE,
+            surface: 0xF7F8FA,
+            line: 0xE7E9EE,
+            text: 0x202129,
+            secondary: 0x616575,
+            blue: 0x414BC9,
+            primary: 0x535EFD,
+            primary_hover: 0x4348E6,
             on_primary: 0xFFFFFF,
-            fill: 0xF2F2F4,
-            fill_hover: 0xEBEBEE,
-            track: 0xE6E6EA,
-            muted: 0x656771,
+            fill: 0xF3F4F6,
+            fill_hover: 0xF0F1F5,
+            track: 0xE7E9EE,
+            muted: 0x717684,
             danger: 0xD92D20,
             attention: 0x805012,
             attention_fill: 0xFFF1D5,
-            selected: 0xE4EDFF,
+            selected: 0xEEEFFF,
         },
         ThemeMode::Dark => Palette {
-            canvas: 0x18181B,
-            panel: 0x222226,
-            surface: 0x1D1D21,
-            line: 0x36363E,
-            text: 0xECECF1,
-            secondary: 0xAAAAB5,
-            blue: 0x82AAFF,
-            primary: 0x96B6FF,
-            primary_hover: 0xB0C8FF,
-            on_primary: 0x18181B,
-            fill: 0x2B2B31,
-            fill_hover: 0x35353D,
-            track: 0x41414B,
-            muted: 0x92929F,
+            canvas: 0x15161A,
+            panel: 0x1C1E23,
+            surface: 0x15161A,
+            line: 0x30323B,
+            text: 0xE9EAF0,
+            secondary: 0xB0B3C0,
+            blue: 0xA9AFFF,
+            primary: 0x5863E8,
+            primary_hover: 0x626DE9,
+            on_primary: 0xFFFFFF,
+            fill: 0x26282F,
+            fill_hover: 0x2C2E37,
+            track: 0x373A44,
+            muted: 0x9A9FAE,
             danger: 0xFF8A80,
             attention: 0xF5C77B,
             attention_fill: 0x413324,
-            selected: 0x293953,
+            selected: 0x292C48,
         },
     }
 }
 
 pub fn set_mode(mode: ThemeMode) {
     DARK.store(mode == ThemeMode::Dark, Ordering::Relaxed);
+    if let Ok(mut transition) = THEME_MOTION.lock() {
+        *transition = None;
+    }
 }
 
 pub fn colors() -> Palette {
-    palette_for(if DARK.load(Ordering::Relaxed) {
-        ThemeMode::Dark
-    } else {
-        ThemeMode::Light
-    })
+    let light = palette_for(ThemeMode::Light);
+    let dark = palette_for(ThemeMode::Dark);
+    let amount = theme_amount();
+    macro_rules! mix {($($field:ident),*)=>{Palette{$($field:blend(light.$field,dark.$field,amount)),*}};}
+    mix!(
+        canvas,
+        panel,
+        surface,
+        line,
+        text,
+        secondary,
+        blue,
+        primary,
+        primary_hover,
+        on_primary,
+        fill,
+        fill_hover,
+        track,
+        muted,
+        danger,
+        attention,
+        attention_fill,
+        selected
+    )
 }
 
 /// Preserve a component's light-mode refinement while supplying its dark role.
 pub fn tone(light: u32, dark: u32) -> u32 {
-    if DARK.load(Ordering::Relaxed) {
-        dark
-    } else {
-        light
-    }
+    blend(light, dark, theme_amount())
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct ChromeLayout {
+    pub navigation_width: f32,
     pub left: f32,
     pub top: f32,
     pub width: f32,
@@ -141,6 +220,7 @@ impl ChromeLayout {
         let left = RAIL + sidebar_extent.min(max_sidebar);
         let top = TITLEBAR + TABS + TOOLBAR;
         Self {
+            navigation_width: 0.,
             left,
             top,
             width: (width - left - inspector_extent).max(1.0),
@@ -150,7 +230,7 @@ impl ChromeLayout {
     }
 
     pub fn sidebar_extent(self) -> f32 {
-        self.left - RAIL
+        self.left - self.navigation_width - RAIL
     }
 
     pub fn at_motion_frame(

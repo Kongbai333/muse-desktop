@@ -40,7 +40,7 @@ impl Render for Notice {
             .flex()
             .flex_col()
             .gap_4()
-            .font_family("Segoe UI Variable")
+            .font_family(crate::theme::UI_FONT)
             .text_size(px(13.))
             .bg(rgb(c.panel))
             .text_color(rgb(c.text))

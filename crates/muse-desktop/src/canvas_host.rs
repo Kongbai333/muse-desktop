@@ -11,6 +11,14 @@ use std::{
         mpsc,
     },
 };
+use webview2_com::{
+    CoreWebView2EnvironmentOptions, CreateCoreWebView2EnvironmentCompletedHandler,
+    Microsoft::Web::WebView2::Win32::{
+        CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2Environment,
+        ICoreWebView2EnvironmentOptions,
+    },
+};
+use windows::core::{HSTRING, PCWSTR};
 use wry::{
     WebContext, WebView, WebViewBuilder,
     http::{Request, Response},
@@ -19,6 +27,42 @@ use wry::{WebViewBuilderExtWindows, WebViewExtWindows};
 
 pub const ORIGIN: &str = "http://muse-canvas.localhost";
 pub const MAX_MESSAGE: usize = 48 * 1024 * 1024;
+
+/// WebView2 冷启动通过回调完成，不在主窗口借用期间同步等待环境进程。
+pub struct CanvasEnvironment {
+    receiver: mpsc::Receiver<Result<ICoreWebView2Environment, String>>,
+}
+impl CanvasEnvironment {
+    pub fn start(root: &Path) -> Result<Self, String> {
+        let (sender, receiver) = mpsc::channel();
+        let options = CoreWebView2EnvironmentOptions::default();
+        unsafe {
+            CreateCoreWebView2EnvironmentWithOptions(
+                PCWSTR::null(),
+                &HSTRING::from(root.join("canvas-webview").as_os_str()),
+                &ICoreWebView2EnvironmentOptions::from(options),
+                &CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
+                    move |result, environment| {
+                        let result = result
+                            .map_err(|_| "画布浏览器环境启动失败，请重试".to_owned())
+                            .and_then(|_| environment.ok_or_else(|| "画布浏览器环境未就绪".into()));
+                        let _ = sender.send(result);
+                        Ok(())
+                    },
+                )),
+            )
+            .map_err(|_| "无法启动画布浏览器环境".to_owned())?;
+        }
+        Ok(Self { receiver })
+    }
+    pub fn poll(&self) -> Option<Result<ICoreWebView2Environment, String>> {
+        match self.receiver.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(_) => Some(Err("画布初始化已中断，请重试".into())),
+        }
+    }
+}
 
 pub struct CanvasHost {
     pub view: WebView,
@@ -40,14 +84,16 @@ impl CanvasHost {
         root: &Path,
         bounds: wry::Rect,
         theme: ThemeMode,
+        library: crate::canvas_store::CanvasLibrary,
+        environment: ICoreWebView2Environment,
     ) -> Result<Self, String> {
-        let library = crate::canvas_store::CanvasLibrary::load(root)?;
         let mut context = WebContext::new(Some(root.join("canvas-webview")));
         let (sender, receiver) = mpsc::channel();
         let media_root = root.to_owned();
         let dark = Arc::new(AtomicBool::new(theme == ThemeMode::Dark));
         let page_theme = dark.clone();
         let view = WebViewBuilder::new_with_web_context(&mut context)
+            .with_environment(environment)
             .with_custom_protocol("muse-canvas".into(), move |_, request| {
                 serve(&media_root, request, page_theme.load(Ordering::Relaxed))
                     .unwrap_or_else(|_| response(404, "text/plain", b"Not found".to_vec()))
@@ -100,6 +146,9 @@ impl CanvasHost {
         }
         if self.visible != visible && self.view.set_visible(visible).is_ok() {
             self.visible = visible;
+            if visible {
+                let _=self.view.evaluate_script("if(document.body&&!matchMedia('(prefers-reduced-motion: reduce)').matches){document.body.animate([{opacity:0,transform:'translateY(6px)'},{opacity:1,transform:'translateY(0)'}],{duration:220,easing:'cubic-bezier(.22,1,.36,1)'});}");
+            }
         }
     }
 

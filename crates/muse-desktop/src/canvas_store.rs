@@ -26,6 +26,13 @@ pub struct CanvasLibrary {
 
 impl CanvasLibrary {
     pub fn load(root: &Path) -> Result<Self, String> {
+        let library = Self::load_index(root)?;
+        library.graph(root, library.active)?;
+        Ok(library)
+    }
+
+    /// 卡片页只读取索引，某一张画布损坏或很大时也不阻塞其他画布的访问。
+    pub fn load_index(root: &Path) -> Result<Self, String> {
         let index = root.join(INDEX_FILE);
         if index.exists() {
             let value = read_json(&index, 1_000_000)?;
@@ -43,7 +50,6 @@ impl CanvasLibrary {
             {
                 return Err("画布列表格式不受支持，已保留原文件".into());
             }
-            library.graph(root, library.active)?;
             return Ok(library);
         }
         let legacy = root.join(LEGACY_FILE);
@@ -110,10 +116,16 @@ impl CanvasLibrary {
     }
 
     pub fn select(&mut self, root: &Path, id: Uuid) -> Result<(), String> {
-        self.graph(root, id)?;
+        self.select_graph(root, id).map(|_| ())
+    }
+
+    /// 选择时返回已验证的内容，避免打开同一画布重复读取和解析。
+    pub fn select_graph(&mut self, root: &Path, id: Uuid) -> Result<Value, String> {
+        let graph = self.graph(root, id)?;
         let mut next = self.clone();
         next.active = id;
-        self.commit(root, next)
+        self.commit(root, next)?;
+        Ok(graph)
     }
 
     pub fn rename(&mut self, root: &Path, id: Uuid, name: &str) -> Result<(), String> {

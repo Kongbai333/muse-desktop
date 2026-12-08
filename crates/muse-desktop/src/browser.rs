@@ -269,6 +269,8 @@ const KEYBOARD_BRIDGE: &str = r#"
     if (event.altKey && event.key === 'ArrowRight') action = 'forward';
     if (event.ctrlKey && event.key.toLowerCase() === 'l') action = 'address';
     if (event.ctrlKey && event.key.toLowerCase() === 'r') action = 'reload';
+    if (event.ctrlKey && event.key.toLowerCase() === 'k') action = 'accounts';
+    if (event.altKey && /^[1-9]$/.test(event.key)) action = 'account-' + event.key;
     if (action) {
       event.preventDefault();
       window.ipc.postMessage(JSON.stringify({kind:'command', action}));
@@ -560,6 +562,10 @@ impl BrowserPool {
             .with_visible(false)
             // Ctrl + wheel / Ctrl + = / Ctrl + - / Ctrl + 0 while the page has focus.
             .with_hotkeys_zoom(true)
+            .with_initialization_script_for_main_only(
+                include_str!("../../../assets/muse-page-theme.js"),
+                true,
+            )
             .with_initialization_script_for_main_only(KEYBOARD_BRIDGE, true)
             .with_initialization_script_for_main_only(page_observer::INITIALIZATION, true)
             .with_initialization_script_for_main_only(crate::studio::ADAPTER, true)
@@ -625,7 +631,9 @@ impl BrowserPool {
                     Some("command") => {
                         if let Some(
                             action @ ("back" | "forward" | "reload" | "address" | "zoom_in"
-                            | "zoom_out" | "zoom_reset"),
+                            | "zoom_out" | "zoom_reset" | "accounts" | "account-1"
+                            | "account-2" | "account-3" | "account-4" | "account-5"
+                            | "account-6" | "account-7" | "account-8" | "account-9"),
                         ) = message.get("action").and_then(|v| v.as_str())
                         {
                             let _ =
@@ -811,6 +819,13 @@ impl BrowserPool {
                 error.get_or_insert_with(|| reason.to_string());
             }
             let _ = tab.view.set_background_color(page_background(mode));
+            // 同步已经加载的 Muse 页面；新页面由初始化脚本接入。
+            if let Err(reason) = tab
+                .view
+                .evaluate_script(include_str!("../../../assets/muse-page-theme.js"))
+            {
+                error.get_or_insert_with(|| reason.to_string());
+            }
         }
         error.map_or(Ok(()), Err)
     }
