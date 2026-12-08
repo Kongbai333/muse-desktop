@@ -134,7 +134,7 @@
     if(tier && tier.length<=32 && !/[\u0000-\u001f]/.test(tier))return tier;
     return ({FREE:'免费版',PAID:'订阅版',COMPLIMENTARY:'赠送版'})[s?.subscriptionType ?? s?.subscription_type] || '套餐';
   }
-  function captureAvatar(root, selected){
+  function captureAvatar(root, selected, maxSize=128){
     const selectors=[
       '[data-hatch-avatar-host]:not([data-hatch-avatar-host-hidden="true"]) video',
       '[data-hatch-avatar-host]:not([data-hatch-avatar-host-hidden="true"]) canvas',
@@ -154,16 +154,19 @@
           const width=media.naturalWidth || media.videoWidth || media.width;
           const height=media.naturalHeight || media.videoHeight || media.height;
           if(!width || !height)continue;
-          const canvas=root.document.createElement('canvas');canvas.width=72;canvas.height=72;
-          const context=canvas.getContext('2d');if(!context)continue;
+          const canvas=root.document.createElement('canvas');
           const edge=Math.min(width,height);
-          context.drawImage(media,(width-edge)/2,(height-edge)/2,edge,edge,0,0,72,72);
-          // Canvas/video elements can be visible before any frame is painted.
-          // Do not persist that transparent placeholder as the account still.
-          const pixels=context.getImageData(0,0,72,72).data;
-          if(!pixels.some((value,index)=>index%4===3 && value!==0))continue;
-          const data=canvas.toDataURL('image/png');
-          if(data.startsWith('data:image/png;base64,') && data.length<=48000){selected?.(media);return data;}
+          // 高分屏优先保留 128px 原图细节；复杂图像降采样以遵守既有消息上限。
+          for(const size of [128,96,72].filter(size=>size<=maxSize)){
+            canvas.width=size;canvas.height=size;
+            const context=canvas.getContext('2d');if(!context)break;
+            context.imageSmoothingEnabled=true;context.imageSmoothingQuality='high';
+            context.drawImage(media,(width-edge)/2,(height-edge)/2,edge,edge,0,0,size,size);
+            const pixels=context.getImageData(0,0,size,size).data;
+            if(!pixels.some((value,index)=>index%4===3 && value!==0))break;
+            const data=canvas.toDataURL('image/png');
+            if(data.startsWith('data:image/png;base64,') && data.length<=48000){selected?.(media,size);return data;}
+          }
         }catch{}
       }
     }
@@ -252,16 +255,19 @@
   let avatarRecording=null;
   const avatarDocument=root.crypto?.randomUUID?.() || String(Date.now());
   let avatarRevision=0,avatarMedia=null,avatarMediaSource='';
+  let avatarCaptureSize=128;
   function readAvatar(){
-    return captureAvatar(root,media=>{
+    return captureAvatar(root,(media,size)=>{
       // URLs stay inside the account page. Only this opaque revision crosses
       // the native boundary; a replacement image/video cannot mix old frames.
       const source=media.currentSrc || media.src || '';
-      if(media!==avatarMedia || source!==avatarMediaSource){
+      // 一段动画使用统一采样尺寸；降采样时重开片段，避免混合不同大小的帧。
+      if(media!==avatarMedia || source!==avatarMediaSource || size!==avatarCaptureSize){
         avatarMedia=media;avatarMediaSource=source;avatarRevision++;
+        avatarCaptureSize=size;
         stopAvatarRecording(true);
       }
-    });
+    },avatarCaptureSize);
   }
   let invite=null, inviteChecked=0, inviteBusy=false;
   let inviteNextAttempt=0, inviteLastAttempt=0, inviteFailures=0, inviteStatus='waiting', inviteController=null;

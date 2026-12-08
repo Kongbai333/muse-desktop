@@ -15,6 +15,14 @@ mod pool_view;
 #[path = "proxy_batch_dialog.rs"]
 mod proxy_batch_dialog;
 use proxy_batch_dialog::BatchImport;
+#[path = "account_locale_ui.rs"]
+mod account_locale_ui;
+use account_locale_ui::LocaleField;
+#[path = "proxy_picker_ui.rs"]
+mod proxy_picker_ui;
+use proxy_picker_ui::NetworkFilter;
+#[path = "pool_lists.rs"]
+mod pool_lists;
 
 struct ConnectionResult {
     draft: ProxyDraft,
@@ -59,7 +67,7 @@ impl Render for PoolWindow {
         div()
             .relative()
             .size_full()
-            .font_family("Segoe UI Variable")
+            .font_family(crate::theme::UI_FONT)
             .text_size(px(13.))
             .bg(rgb(colors().panel))
             .text_color(rgb(colors().text))
@@ -108,11 +116,26 @@ pub(super) struct AccountDialog {
     screen: Option<PoolScreen>,
     tab: PoolTab,
     parked: Option<Box<AccountDialog>>,
+    pool_return_focus: Option<FocusHandle>,
     source: Option<Uuid>,
-    sources_open: bool,
     batch: Option<BatchImport>,
     route: RouteChoice,
     picking: bool,
+    network_transition: Option<TransitionState>,
+    network_focus: FocusHandle,
+    network_anchor: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    network_cursor: usize,
+    network_filter: NetworkFilter,
+    proxy_search: Entity<TextInput>,
+    proxy_scroll: ScrollHandle,
+    proxy_endpoints: HashMap<Uuid, String>,
+    proxy_search_revision: u64,
+    locale_menu: Option<(LocaleField, TransitionState)>,
+    form_focus: FocusHandle,
+    language_focus: FocusHandle,
+    timezone_focus: FocusHandle,
+    cancel_focus: FocusHandle,
+    save_focus: FocusHandle,
     name: Entity<TextInput>,
     cookie: Entity<TextInput>,
     host: Entity<TextInput>,
@@ -122,7 +145,6 @@ pub(super) struct AccountDialog {
     enabled: bool,
     protocol: ProxyProtocol,
     force: bool,
-    advanced: bool,
     language: Entity<TextInput>,
     timezone: Entity<TextInput>,
     message: String,
@@ -137,6 +159,14 @@ pub(super) struct AccountDialog {
     transition: crate::motion::TransitionState,
 }
 impl AccountDialog {
+    // 表单的 parked 保存原列表，列表的 parked 才是另一标签，二者不能混用。
+    fn pool_list_mut(&mut self) -> &mut Self {
+        if self.screen == Some(PoolScreen::List) || self.parked.is_none() {
+            self
+        } else {
+            self.parked.as_deref_mut().unwrap().pool_list_mut()
+        }
+    }
     pub(super) fn is_drawer(&self) -> bool {
         self.screen.is_some()
     }
@@ -190,17 +220,51 @@ impl AccountDialog {
             input.set_placeholder("跟随系统（留空）");
             input
         });
+        let proxy_search = cx.new(|cx| {
+            let mut input = TextInput::new("", cx);
+            input.set_placeholder("搜索名称、协议或订阅…");
+            input.set_font_size(13.);
+            input
+        });
+        cx.observe(&proxy_search, |this, input, cx| {
+            let revision = input.read(cx).revision();
+            if let Some(dialog) = this.account_dialog.as_mut()
+                && dialog.proxy_search.entity_id() == input.entity_id()
+                && dialog.proxy_search_revision != revision
+            {
+                dialog.proxy_search_revision = revision;
+                dialog.network_cursor = 0;
+                dialog.proxy_scroll.set_offset(point(px(0.), px(0.)));
+            }
+            cx.notify();
+        })
+        .detach();
         let mut dialog = Self {
             owner,
             removing,
             screen: None,
             tab: PoolTab::default(),
             parked: None,
+            pool_return_focus: None,
             source: None,
-            sources_open: false,
             batch: None,
             route: RouteChoice::System,
             picking: false,
+            network_transition: None,
+            network_focus: cx.focus_handle().tab_stop(true),
+            network_anchor: std::rc::Rc::new(std::cell::Cell::new(None)),
+            network_cursor: 0,
+            network_filter: NetworkFilter::All,
+            proxy_search,
+            proxy_scroll: ScrollHandle::default(),
+            proxy_endpoints: HashMap::new(),
+            proxy_search_revision: 0,
+            locale_menu: None,
+            form_focus: cx.focus_handle(),
+            language_focus: cx.focus_handle().tab_stop(true),
+            timezone_focus: cx.focus_handle().tab_stop(true),
+            cancel_focus: cx.focus_handle().tab_stop(true),
+            save_focus: cx.focus_handle().tab_stop(true),
             name,
             cookie,
             host,
@@ -210,7 +274,6 @@ impl AccountDialog {
             enabled: draft.enabled,
             protocol: draft.protocol,
             force: draft.force_proxy,
-            advanced: false,
             language,
             timezone,
             message: String::new(),
@@ -232,11 +295,18 @@ impl AccountDialog {
         self.default_name = value;
     }
     fn reading_form(&mut self, ticket: Uuid) -> Option<&mut Self> {
-        if self.refresh == Some(ticket) {
+        if self.refresh == Some(ticket) && !self.transition.is_exiting() {
             Some(self)
         } else {
             self.parked.as_deref_mut()?.reading_form(ticket)
         }
+    }
+    fn has_reading_form(&self, ticket: Uuid) -> bool {
+        (self.refresh == Some(ticket) && !self.transition.is_exiting())
+            || self
+                .parked
+                .as_deref()
+                .is_some_and(|dialog| dialog.has_reading_form(ticket))
     }
     /// The typed name, or the suggested default when the box is left empty.
     fn name_or_default(&self, cx: &App) -> String {
@@ -281,6 +351,149 @@ impl AccountDialog {
 }
 
 impl MuseWindow {
+    /// 延用既有启动入口，支持直接进入代理列表/表单，便于定位页面和检查布局。
+    pub(super) fn open_proxy_location(
+        &mut self,
+        location: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_proxy_pool(window, cx);
+        if matches!(location, "manual" | "add" | "batch") {
+            self.select_pool_tab(PoolTab::Manual, cx);
+        }
+        if location == "add" {
+            self.show_proxy_pool_screen(PoolScreen::Edit(None), window, cx);
+        }
+        if location == "batch" {
+            self.show_proxy_pool_screen(PoolScreen::Batch, window, cx);
+        }
+        if location == "subscription" {
+            self.show_proxy_pool_screen(PoolScreen::AddSubscription, window, cx);
+        }
+    }
+    pub(super) fn open_account_network(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_network_picker(window, cx);
+    }
+    pub(super) fn enter_embedded_pool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pool_host_window = Some(window.window_handle());
+        self.pool_focus = Some(self.focus.clone());
+        self.account_dialog = self
+            .pool_parked
+            .take()
+            .or_else(|| Some(self.new_pool_tab(PoolTab::Subscriptions, cx)));
+        let endpoints = self.proxy_endpoint_labels();
+        if let Some(dialog) = self.account_dialog.as_mut() {
+            dialog.proxy_endpoints = endpoints;
+        }
+    }
+
+    pub(super) fn park_embedded_pool(&mut self) {
+        if self.pool_window.is_none() && self.proxy_drawer_visible() {
+            self.pool_parked = self.account_dialog.take();
+        }
+    }
+
+    fn pending_pool_form(&mut self, nonce: Uuid) -> Option<&mut AccountDialog> {
+        if self
+            .account_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.is_drawer() && dialog.has_reading_form(nonce))
+        {
+            self.account_dialog.as_mut()?.reading_form(nonce)
+        } else {
+            self.pool_parked.as_mut()?.reading_form(nonce)
+        }
+    }
+
+    pub(super) fn render_embedded_pool(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
+        if let Some(dialog) = self
+            .account_dialog
+            .as_ref()
+            .filter(|dialog| dialog.is_drawer())
+        {
+            return self
+                .render_pool_view(dialog.screen.unwrap(), dialog, window, cx)
+                .into_any_element();
+        }
+        div()
+            .size_full()
+            .bg(rgb(colors().canvas))
+            .into_any_element()
+    }
+
+    pub(super) fn pool_modal_open(&self) -> bool {
+        self.account_dialog.as_ref().is_some_and(|dialog| {
+            dialog
+                .screen
+                .is_some_and(|screen| screen != PoolScreen::List)
+        })
+    }
+
+    fn close_pool_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.account_dialog.as_mut().filter(|dialog| {
+            dialog
+                .screen
+                .is_some_and(|screen| screen != PoolScreen::List)
+        }) else {
+            return;
+        };
+        let Some(generation) = dialog.transition.begin_exit() else {
+            return;
+        };
+        // 取消新增订阅后不再接收异步读取结果，退出动画期间也不能追加节点。
+        dialog.refresh = None;
+        window.focus(&dialog.form_focus);
+        self.schedule_overlay_removal(
+            MotionKind::Modal,
+            generation,
+            window,
+            cx,
+            |this, generation, window, cx| {
+                if this
+                    .account_dialog
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.transition.finish_exit(generation))
+                {
+                    this.restore_pool_list(window, cx);
+                }
+            },
+        );
+    }
+
+    fn restore_pool_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.account_dialog.take();
+        let focus = current
+            .as_ref()
+            .and_then(|dialog| dialog.pool_return_focus.clone());
+        let mut list = current
+            .and_then(|dialog| {
+                if dialog.screen == Some(PoolScreen::List) {
+                    Some(dialog)
+                } else {
+                    dialog.parked.map(|list| *list)
+                }
+            })
+            .unwrap_or_else(|| self.new_pool_tab(PoolTab::Subscriptions, cx));
+        if list
+            .source
+            .is_some_and(|id| !self.workspace.subscriptions.iter().any(|sub| sub.id == id))
+        {
+            list.source = None;
+        }
+        list.transition = TransitionState::visible();
+        list.proxy_endpoints = self.proxy_endpoint_labels();
+        self.account_dialog = Some(list);
+        if let Some(focus) = focus.as_ref().or(self.pool_focus.as_ref()) {
+            window.focus(focus);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn embedded_pool(&self) -> bool {
+        self.pool_window.is_none() && self.shell_page() == crate::shell_state::Page::Proxies
+    }
+
     pub(super) fn tab_account_field(
         &self,
         backwards: bool,
@@ -290,33 +503,34 @@ impl MuseWindow {
         let Some(dialog) = &self.account_dialog else {
             return;
         };
-        let fields = match dialog.screen {
-            Some(PoolScreen::AddSubscription) => vec![&dialog.name, &dialog.secret],
-            Some(PoolScreen::Edit(_)) => vec![
-                &dialog.name,
-                &dialog.host,
-                &dialog.port,
-                &dialog.user,
-                &dialog.secret,
-            ],
-            None if !dialog.removing => {
-                let mut fields = vec![&dialog.name];
-                if dialog.owner.is_none() {
-                    fields.push(&dialog.cookie);
-                }
-                fields.extend([&dialog.language, &dialog.timezone]);
-                fields
-            }
-            _ => return,
-        };
-        let count = fields.len();
-        let next = fields
-            .iter()
-            .position(|field| field.read(cx).is_focused(window))
-            .map_or(0, |index| {
-                (index + if backwards { count - 1 } else { 1 }) % count
-            });
-        window.focus(&fields[next].read(cx).focus_handle(cx));
+        if dialog.screen == Some(PoolScreen::List) {
+            return;
+        }
+        if backwards {
+            window.focus_prev();
+        } else {
+            window.focus_next();
+        }
+        if !dialog.form_focus.contains_focused(window, cx) {
+            let busy = dialog.refresh.is_some()
+                || dialog
+                    .batch
+                    .as_ref()
+                    .is_some_and(|batch| !batch.can_confirm());
+            let first_is_name = dialog.screen.is_none() && !dialog.removing
+                || matches!(
+                    dialog.screen,
+                    Some(PoolScreen::Edit(_) | PoolScreen::AddSubscription)
+                );
+            let target = if backwards && !busy {
+                dialog.save_focus.clone()
+            } else if first_is_name && !backwards {
+                dialog.name.read(cx).focus_handle(cx)
+            } else {
+                dialog.cancel_focus.clone()
+            };
+            window.focus(&target);
+        }
         cx.stop_propagation();
     }
 
@@ -426,8 +640,7 @@ impl MuseWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.updates.open
-            || !self.save_enabled
+        if !self.save_enabled
             || self.cookie_dialog.is_some()
             || self
                 .account_dialog
@@ -444,6 +657,7 @@ impl MuseWindow {
         if owner.is_none() {
             dialog.set_default_name(format!("账号 {}", self.workspace.accounts.len() + 1), cx);
         }
+        dialog.proxy_endpoints = self.proxy_endpoint_labels();
         if let Some(account) = owner.and_then(|id| self.workspace.account(id)) {
             dialog.language.update(cx, |input, cx| {
                 input.set_text(
@@ -488,6 +702,44 @@ impl MuseWindow {
         cx.notify();
     }
     pub(super) fn close_account_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .account_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.picking)
+        {
+            self.close_network_picker(window, cx);
+            return;
+        }
+        if self.account_dialog.as_ref().is_some_and(|dialog| {
+            dialog
+                .locale_menu
+                .is_some_and(|(_, state)| !state.is_exiting())
+        }) {
+            self.close_locale_menu(window, cx);
+            return;
+        }
+        if self.pool_modal_open() {
+            if self
+                .pool_window
+                .is_some_and(|handle| handle.window_id() != window.window_handle().window_id())
+            {
+                return;
+            }
+            self.close_pool_modal(window, cx);
+            return;
+        }
+        if self.embedded_pool() {
+            if self
+                .account_dialog
+                .as_ref()
+                .is_some_and(|d| d.screen == Some(PoolScreen::List))
+            {
+                self.navigate_shell(crate::shell_state::Page::Browser, window, cx);
+            } else {
+                self.show_proxy_pool_screen(PoolScreen::List, window, cx);
+            }
+            return;
+        }
         if self.pool_window.is_some() && self.proxy_drawer_visible() {
             if self.pool_window.map(|handle| handle.window_id())
                 != Some(window.window_handle().window_id())
@@ -522,11 +774,6 @@ impl MuseWindow {
                 self.show_proxy_pool_screen(PoolScreen::List, window, cx);
                 return;
             }
-            _ if dialog.picking => {
-                dialog.picking = false;
-                cx.notify();
-                return;
-            }
             _ => {}
         }
         let Some(generation) = dialog.transition.begin_exit() else {
@@ -545,6 +792,14 @@ impl MuseWindow {
 
     /// Click outside the panel: leave proxy sub-screens and close, like Esc twice.
     fn dismiss_account_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .account_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.picking)
+        {
+            self.close_network_picker(window, cx);
+            return;
+        }
         let Some(dialog) = self
             .account_dialog
             .as_mut()
@@ -553,6 +808,8 @@ impl MuseWindow {
             return;
         };
         dialog.picking = false;
+        dialog.network_transition = None;
+        dialog.locale_menu = None;
         if matches!(
             dialog.screen,
             Some(PoolScreen::Edit(_) | PoolScreen::Remove(_) | PoolScreen::Batch)
@@ -586,6 +843,12 @@ impl MuseWindow {
             .is_some_and(|handle| handle.window_id() != window.window_handle().window_id())
         {
             return;
+        }
+        // 保存完成后直接退出表单，不让尚未收起的选项列表截住关闭流程。
+        if let Some(dialog) = self.account_dialog.as_mut() {
+            dialog.locale_menu = None;
+            dialog.picking = false;
+            dialog.network_transition = None;
         }
         let Some(dialog) = self
             .account_dialog
@@ -767,13 +1030,8 @@ impl MuseWindow {
         Ok(())
     }
     pub(super) fn poll_account_dialog(&mut self, cx: &mut Context<Self>) -> bool {
-        let manual_empty = self.workspace.proxy_profiles.is_empty();
         let Some(dialog) = self.account_dialog.as_mut().filter(|dialog| {
-            !dialog.transition.is_exiting()
-                && (matches!(dialog.screen, Some(PoolScreen::Edit(_)))
-                    || (manual_empty
-                        && dialog.screen == Some(PoolScreen::List)
-                        && dialog.tab == PoolTab::Manual))
+            !dialog.transition.is_exiting() && matches!(dialog.screen, Some(PoolScreen::Edit(_)))
         }) else {
             return false;
         };
@@ -887,17 +1145,17 @@ impl MuseWindow {
     }
 
     pub(super) fn open_proxy_pool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pool_window.is_none() && self.account_dialog.is_none() {
+            self.navigate_shell(crate::shell_state::Page::Proxies, window, cx);
+            return;
+        }
         if let Some(existing) = self.pool_window {
             cx.defer(move |cx| {
                 let _ = existing.update(cx, |_, window, _| window.activate_window());
             });
             return;
         }
-        if self.updates.open
-            || !self.save_enabled
-            || self.cookie_dialog.is_some()
-            || self.transfer_dialog.is_some()
-        {
+        if !self.save_enabled || self.cookie_dialog.is_some() || self.transfer_dialog.is_some() {
             return;
         }
         if self
@@ -906,6 +1164,10 @@ impl MuseWindow {
             .is_some_and(|dialog| dialog.screen.is_some())
         {
             return;
+        }
+        if let Some(dialog) = self.account_dialog.as_mut() {
+            dialog.picking = false;
+            dialog.network_transition = None;
         }
         self.account_dialog_return = self
             .account_dialog
@@ -994,6 +1256,10 @@ impl MuseWindow {
         self.pool_window = None;
         self.pool_focus = None;
         self.account_dialog = self.account_dialog_return.take();
+        let endpoints = self.proxy_endpoint_labels();
+        if let Some(dialog) = self.account_dialog.as_mut() {
+            dialog.proxy_endpoints = endpoints;
+        }
         cx.notify();
     }
 
@@ -1001,7 +1267,7 @@ impl MuseWindow {
         let Some(dialog) = self.account_dialog.as_mut() else {
             return;
         };
-        let Some(window) = self.pool_window else {
+        let Some(window) = self.pool_window.map(Into::into).or(self.pool_host_window) else {
             return;
         };
         if dialog.refresh.is_some()
@@ -1062,7 +1328,7 @@ impl MuseWindow {
                     if let Some(id) = existing {
                         if !matches!(host.pool_feedback.get(&id), Some(SourceFeedback::Reading(ticket)) if *ticket == nonce) { return None; }
                     } else {
-                        host.account_dialog.as_mut()?.reading_form(nonce)?;
+                        host.pending_pool_form(nonce)?;
                     }
                     let result = result.and_then(|entries| {
                         crate::subscriptions::replace(
@@ -1087,7 +1353,7 @@ impl MuseWindow {
                             cx.notify();
                             if existing.is_none() {
                                 let id = host.workspace.subscriptions.last()?.id;
-                                let dialog = host.account_dialog.as_mut()?.reading_form(nonce)?;
+                                let dialog = host.pending_pool_form(nonce)?;
                                 dialog.refresh = None;
                                 dialog.source = Some(id);
                                 dialog.name.update(cx, |input, cx| input.set_text("", cx));
@@ -1098,7 +1364,7 @@ impl MuseWindow {
                         Err(error) => {
                             if let Some(id) = existing {
                                 host.pool_feedback.insert(id, SourceFeedback::Failed(error));
-                            } else if let Some(dialog) = host.account_dialog.as_mut().and_then(|dialog| dialog.reading_form(nonce)) {
+                            } else if let Some(dialog) = host.pending_pool_form(nonce) {
                                 dialog.refresh = None;
                                 dialog.message = error;
                                 dialog.test_ok = Some(false);
@@ -1110,417 +1376,19 @@ impl MuseWindow {
             }).ok().flatten();
             if let Some(id) = added {
                 let _ = window.update(cx, |_, window, cx| { let _ = host.update(cx, |host, cx| {
-                    host.show_proxy_pool_screen(PoolScreen::List, window, cx);
-                    if let Some(dialog) = &mut host.account_dialog { dialog.source = Some(id); }
+                    if host.proxy_drawer_visible() && host.account_dialog.as_ref().is_some_and(|dialog|dialog.source==Some(id)) {
+                        host.show_proxy_pool_screen(PoolScreen::List, window, cx);
+                        if let Some(dialog) = &mut host.account_dialog { dialog.pool_list_mut().source = Some(id); }
+                    } else if host.pool_parked.as_ref().is_some_and(|dialog|dialog.source==Some(id)) && let Some(mut dialog) = host.pool_parked.take() {
+                        if let Some(previous)=dialog.parked.take() { dialog=*previous; }
+                        dialog.screen=Some(PoolScreen::List);dialog.source=Some(id);dialog.refresh=None;
+                        host.pool_parked=Some(dialog);cx.notify();
+                    }
                 }); });
             }
         })
         .detach();
         cx.notify();
-    }
-
-    fn render_subscriptions(
-        &self,
-        dialog: &AccountDialog,
-        narrow: bool,
-        cx: &Context<Self>,
-    ) -> Div {
-        let mut sources: Vec<_> = self.workspace.subscriptions.iter().collect();
-        sources.sort_by(|left, right| (&left.name, left.id).cmp(&(&right.name, right.id)));
-        let selected = sources
-            .iter()
-            .copied()
-            .find(|sub| Some(sub.id) == dialog.source)
-            .or_else(|| sources.first().copied());
-        let nav = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .min_h_0()
-            .flex_none()
-            .when(!narrow, |el| {
-                el.w(px(196.))
-                    .pr_3()
-                    .border_r_1()
-                    .border_color(rgb(colors().line))
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(if narrow && selected.is_some() {
-                        keyboard_control(div().id("source-selector"))
-                            .flex_1()
-                            .min_w_0()
-                            .px_2()
-                            .h(px(34.))
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .rounded_md()
-                            .bg(rgb(colors().fill))
-                            .cursor_pointer()
-                            .child(
-                                div().flex_1().truncate().child(
-                                    selected.map(|sub| sub.name.clone()).unwrap_or_default(),
-                                ),
-                            )
-                            .child(glyph("chevron-down", 14., colors().secondary))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(dialog) = &mut this.account_dialog {
-                                    dialog.sources_open = !dialog.sources_open;
-                                }
-                                cx.notify();
-                            }))
-                            .into_any_element()
-                    } else {
-                        section_title("订阅来源").flex_1().into_any_element()
-                    })
-                    .child(icon_button(
-                        "pool-add-sub",
-                        "plus",
-                        "添加订阅",
-                        true,
-                        false,
-                        cx.listener(|this, _, window, cx| {
-                            this.show_proxy_pool_screen(PoolScreen::AddSubscription, window, cx)
-                        }),
-                    )),
-            )
-            .when(!narrow || dialog.sources_open, |el| {
-                el.child(
-                    div()
-                        .id("pool-sources")
-                        .min_h_0()
-                        .when(narrow, |list| list.max_h(px(86.)))
-                        .overflow_y_scroll()
-                        .children(sources.iter().map(|sub| {
-                            let id = sub.id;
-                            let active = selected.is_some_and(|sub| sub.id == id);
-                            keyboard_control(div().id(id))
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .px_2()
-                                .h(px(34.))
-                                .rounded_md()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(rgb(colors().fill_hover)))
-                                .when(active, |el| {
-                                    el.bg(rgb(colors().selected))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                })
-                                .child(glyph(
-                                    "shield-check",
-                                    15.,
-                                    if active {
-                                        colors().blue
-                                    } else {
-                                        colors().secondary
-                                    },
-                                ))
-                                .child(div().flex_1().min_w_0().truncate().child(sub.name.clone()))
-                                .tooltip({
-                                    let name = sub.name.clone();
-                                    move |_, cx| {
-                                        cx.new(|_| super::chrome::AccountHint(name.clone())).into()
-                                    }
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(dialog) = &mut this.account_dialog {
-                                        dialog.source = Some(id);
-                                        dialog.sources_open = false;
-                                        dialog.message.clear();
-                                    }
-                                    cx.notify();
-                                }))
-                        })),
-                )
-            });
-        div()
-            .flex()
-            .flex_1()
-            .min_h_0()
-            .gap_3()
-            .when(narrow, |el| el.flex_col())
-            .child(nav)
-            .children(selected.map(|sub| {
-                let id = sub.id;
-                let feedback = self.pool_feedback.get(&id);
-                let reading = matches!(feedback, Some(SourceFeedback::Reading(_)));
-                let ready = sub.nodes.iter().filter(|node| node.selectable()).count();
-                div()
-                    .id(ElementId::Name(id.to_string().into()))
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .child(
-                        div()
-                            .flex_none()
-                            .px_2()
-                            .py_1()
-                            .bg(rgb(colors().surface))
-                            .flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .id("selected-source-name")
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(sub.name.clone())
-                                    .tooltip({
-                                        let name = sub.name.clone();
-                                        move |_, cx| {
-                                            cx.new(|_| super::chrome::AccountHint(name.clone()))
-                                                .into()
-                                        }
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(colors().secondary))
-                                    .child(format!("已加入 {ready} / {}", sub.nodes.len())),
-                            )
-                            .child(icon_button(
-                                "refresh-sub",
-                                "reload",
-                                if reading {
-                                    "正在读取订阅"
-                                } else {
-                                    "刷新订阅"
-                                },
-                                !reading,
-                                false,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.refresh_subscription(Some(id), cx)
-                                }),
-                            ))
-                            .child(icon_button(
-                                "delete-sub",
-                                "trash",
-                                "删除订阅",
-                                !reading,
-                                false,
-                                cx.listener(move |this, _, window, cx| {
-                                    this.show_proxy_pool_screen(
-                                        PoolScreen::DeleteSubscription(id),
-                                        window,
-                                        cx,
-                                    )
-                                }),
-                            )),
-                    )
-                    .when_some(feedback, |el, state| {
-                        let (text, color, icon) = match state {
-                            SourceFeedback::Reading(_) => {
-                                ("正在读取订阅…".into(), colors().secondary, "reload")
-                            }
-                            SourceFeedback::Updated => {
-                                ("节点配置已更新".into(), colors().secondary, "circle-check")
-                            }
-                            SourceFeedback::Changed => (
-                                "节点配置已更新，请检查受影响账号的绑定".into(),
-                                colors().attention,
-                                "help-circle",
-                            ),
-                            SourceFeedback::Failed(reason) => {
-                                (reason.clone(), colors().danger, "help-circle")
-                            }
-                        };
-                        el.child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(glyph(icon, 14., color).flex_none())
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .text_size(px(crate::theme::CAPTION))
-                                        .text_color(rgb(color))
-                                        .child(div().w_full().child(text))
-                                        .when(matches!(state, SourceFeedback::Failed(_)), |el| {
-                                            el.child(
-                                                div()
-                                                    .w_full()
-                                                    .text_color(rgb(colors().secondary))
-                                                    .child("已保留原节点和账号绑定，可重新刷新。"),
-                                            )
-                                        }),
-                                ),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex_none()
-                            .px_2()
-                            .pt_2()
-                            .pb_1()
-                            .flex()
-                            .gap_2()
-                            .text_size(px(crate::theme::CAPTION))
-                            .text_color(rgb(colors().secondary))
-                            .child(div().flex_1().child("节点名称"))
-                            .child(column(54., "协议"))
-                            .child(column(94., "加入代理池")),
-                    )
-                    .child(
-                        div()
-                            .id("source-nodes")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .when(sub.nodes.is_empty(), |el| {
-                                el.child(quiet_line("没有缓存节点，可刷新订阅。"))
-                            })
-                            .children(sub.nodes.iter().map(|node| {
-                                let ready = node.revision.is_some();
-                                let joined = node.selectable();
-                                let node_id = node.id;
-                                let bindings = self
-                                    .workspace
-                                    .accounts
-                                    .iter()
-                                    .filter(|account| {
-                                        RouteChoice::from(account.network)
-                                            == RouteChoice::Node(node_id)
-                                    })
-                                    .count();
-                                let header = div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .id(node.id)
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .child(node.name.clone())
-                                            .tooltip({
-                                                let name = node.name.clone();
-                                                move |_, cx| {
-                                                    cx.new(|_| {
-                                                        super::chrome::AccountHint(name.clone())
-                                                    })
-                                                    .into()
-                                                }
-                                            }),
-                                    )
-                                    .child(
-                                        column(54., node.protocol.to_ascii_uppercase())
-                                            .text_color(rgb(colors().secondary)),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(ElementId::Name(format!("join-{node_id}").into()))
-                                            .w(px(94.))
-                                            .flex_none()
-                                            .h(px(28.))
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .rounded_md()
-                                            .when(ready, |el| {
-                                                keyboard_control(el)
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(rgb(colors().fill_hover)))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        let result = proxy_pool::set_membership(
-                                                            &this.data_dir,
-                                                            &mut this.workspace,
-                                                            id,
-                                                            node_id,
-                                                            !joined,
-                                                        );
-                                                        if let Some(dialog) =
-                                                            &mut this.account_dialog
-                                                        {
-                                                            dialog.message =
-                                                                result.err().unwrap_or_default();
-                                                        }
-                                                        cx.notify();
-                                                    }))
-                                            })
-                                            .child(
-                                                div()
-                                                    .w(px(32.))
-                                                    .h(px(18.))
-                                                    .rounded_full()
-                                                    .p(px(2.))
-                                                    .flex()
-                                                    .items_center()
-                                                    .bg(rgb(if joined {
-                                                        colors().primary
-                                                    } else {
-                                                        colors().track
-                                                    }))
-                                                    .when(joined, |el| el.justify_end())
-                                                    .child(div().size(px(14.)).rounded_full().bg(
-                                                        rgb(if joined {
-                                                            colors().on_primary
-                                                        } else {
-                                                            colors().panel
-                                                        }),
-                                                    )),
-                                            )
-                                            .child(if !ready {
-                                                "受限"
-                                            } else if joined {
-                                                "已开"
-                                            } else {
-                                                "已关"
-                                            }),
-                                    );
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .flex_none()
-                                    .px_2()
-                                    .py(px(6.))
-                                    .border_t_1()
-                                    .border_color(rgb(colors().line))
-                                    .text_size(px(13.))
-                                    .child(header)
-                                    .when(bindings > 0, |row| {
-                                        row.child(
-                                            div()
-                                                .text_size(px(crate::theme::CAPTION))
-                                                .text_color(rgb(colors().secondary))
-                                                .child(format!(
-                                                    "{bindings} 个账号使用 · 现有绑定不变"
-                                                )),
-                                        )
-                                    })
-                                    .when(!ready, |row| {
-                                        row.child(
-                                            div()
-                                                .w_full()
-                                                .pt(px(2.))
-                                                .text_size(px(crate::theme::CAPTION))
-                                                .text_color(rgb(colors().attention))
-                                                .child(node.reason.clone().unwrap_or_else(|| {
-                                                    "刷新订阅可查看原因".into()
-                                                })),
-                                        )
-                                    })
-                            })),
-                    )
-            }))
     }
 
     fn show_proxy_pool_screen(
@@ -1530,23 +1398,14 @@ impl MuseWindow {
         cx: &mut Context<Self>,
     ) {
         if screen == PoolScreen::List {
-            let mut dialog = self
-                .account_dialog
-                .take()
-                .and_then(|dialog| {
-                    if dialog.screen == Some(PoolScreen::List) {
-                        Some(dialog)
-                    } else {
-                        dialog.parked.map(|list| *list)
-                    }
-                })
-                .unwrap_or_else(|| self.new_pool_tab(PoolTab::Subscriptions, cx));
-            dialog.sources_open = false;
-            self.account_dialog = Some(dialog);
-            if let Some(focus) = &self.pool_focus {
-                window.focus(focus);
+            if self.pool_modal_open() {
+                self.close_pool_modal(window, cx);
+            } else {
+                self.restore_pool_list(window, cx);
             }
-            cx.notify();
+            return;
+        }
+        if self.pool_modal_open() {
             return;
         }
         let mut name = String::new();
@@ -1586,6 +1445,7 @@ impl MuseWindow {
             );
         }
         dialog.screen = Some(screen);
+        dialog.pool_return_focus = window.focused(cx);
         if screen == PoolScreen::AddSubscription {
             dialog
                 .secret
@@ -1596,13 +1456,16 @@ impl MuseWindow {
         }
         dialog.message = message;
         if self.account_dialog.is_some() || self.account_dialog_return.is_some() {
-            dialog.transition = TransitionState::visible();
+            dialog.transition = TransitionState::entering();
         }
         dialog.parked = self.account_dialog.take().map(Box::new);
         if matches!(screen, PoolScreen::Edit(_) | PoolScreen::AddSubscription) {
             window.focus(&dialog.name.read(cx).focus_handle(cx));
         } else {
-            window.focus(self.pool_focus.as_ref().unwrap_or(&self.focus));
+            window.focus(&dialog.cancel_focus);
+        }
+        if let Some(list) = dialog.parked.as_deref_mut() {
+            list.transition = TransitionState::visible();
         }
         self.account_dialog = Some(dialog);
         cx.notify();
@@ -1650,17 +1513,17 @@ impl MuseWindow {
                     self.fail_studio_job(id, "账号代理已更新，请重新提交", cx);
                 }
                 self.refresh_proxy_editor(cx);
-                if screen == PoolScreen::Edit(None)
-                    && self
-                        .account_dialog
-                        .as_ref()
-                        .is_some_and(|d| d.screen == Some(PoolScreen::List))
-                {
-                    let mut fresh = self.new_pool_tab(PoolTab::Manual, cx);
-                    fresh.parked = self.account_dialog.take().and_then(|d| d.parked);
-                    self.account_dialog = Some(fresh);
-                }
                 self.show_proxy_pool_screen(PoolScreen::List, window, cx);
+                if let Some(dialog) = self.account_dialog.as_mut() {
+                    let dialog = dialog.pool_list_mut();
+                    dialog.test_ok = Some(true);
+                    dialog.message = match screen {
+                        PoolScreen::Edit(_) => "代理已保存".into(),
+                        PoolScreen::Remove(_) => "代理已删除".into(),
+                        PoolScreen::DeleteSubscription(_) => "订阅已删除".into(),
+                        _ => String::new(),
+                    };
+                }
             }
             Err(error) => {
                 if let Some(dialog) = self.account_dialog.as_mut() {
@@ -1670,300 +1533,6 @@ impl MuseWindow {
                 cx.notify();
             }
         }
-    }
-
-    fn render_pool_list(&self, cx: &Context<Self>) -> Div {
-        let profiles = &self.workspace.proxy_profiles;
-        if profiles.is_empty() {
-            return quiet_line("尚未添加手动代理");
-        }
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .children(profiles.iter().map(|profile| {
-                let id = profile.id;
-                let users = proxy_pool::references(&self.workspace, id);
-                let count = users.len();
-                div()
-                    .id(ElementId::Name(id.to_string().into()))
-                    .px_3()
-                    .h(px(46.))
-                    .rounded_lg()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .hover(|style| style.bg(rgb(colors().fill)))
-                    .child(glyph("world", 16., colors().secondary).flex_none())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .id("manual-proxy-name")
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(profile.name.clone())
-                            .tooltip({
-                                let name = profile.name.clone();
-                                move |_, cx| {
-                                    cx.new(|_| super::chrome::AccountHint(name.clone())).into()
-                                }
-                            }),
-                    )
-                    .child(
-                        column(52., profile.protocol.to_ascii_uppercase())
-                            .text_color(rgb(colors().secondary)),
-                    )
-                    .child(
-                        column(72., format!("{count} 个账号")).text_color(rgb(colors().secondary)),
-                    )
-                    .child(icon_button(
-                        "edit-pool-proxy",
-                        "pencil",
-                        "编辑代理",
-                        true,
-                        false,
-                        cx.listener(move |this, _, window, cx| {
-                            this.show_proxy_pool_screen(PoolScreen::Edit(Some(id)), window, cx)
-                        }),
-                    ))
-                    .child(icon_button(
-                        "remove-pool-proxy",
-                        "trash",
-                        if count == 0 {
-                            "删除代理"
-                        } else {
-                            "仍有账号使用，无法删除"
-                        },
-                        count == 0,
-                        false,
-                        cx.listener(move |this, _, window, cx| {
-                            this.show_proxy_pool_screen(PoolScreen::Remove(id), window, cx)
-                        }),
-                    ))
-            }))
-    }
-
-    fn render_dialog_network(&self, dialog: &AccountDialog, cx: &Context<Self>) -> Div {
-        let mut choices: Vec<(ElementId, String, String, RouteChoice)> = vec![(
-            "pick-system".into(),
-            "系统网络".into(),
-            "沿用 Windows 的网络设置".into(),
-            RouteChoice::System,
-        )];
-        if dialog.route == RouteChoice::Legacy {
-            choices.push((
-                "pick-legacy".into(),
-                "原代理（未迁入）".into(),
-                "旧版保存的代理，保存后保持不变".into(),
-                RouteChoice::Legacy,
-            ));
-        }
-        for profile in &self.workspace.proxy_profiles {
-            let count = proxy_pool::references(&self.workspace, profile.id).len();
-            choices.push((
-                ElementId::Name(profile.id.to_string().into()),
-                profile.name.clone(),
-                if count == 0 {
-                    format!("{} · 未使用", profile.protocol.to_ascii_uppercase())
-                } else {
-                    format!(
-                        "{} · {count} 个账号使用",
-                        profile.protocol.to_ascii_uppercase()
-                    )
-                },
-                RouteChoice::Pool(profile.id),
-            ));
-        }
-        if let RouteChoice::Pool(id) = dialog.route
-            && self.workspace.proxy_profile(id).is_none()
-        {
-            choices.push((
-                "pick-missing".into(),
-                "代理已不存在".into(),
-                "请改选其他网络连接".into(),
-                dialog.route,
-            ));
-        }
-        for sub in &self.workspace.subscriptions {
-            for node in sub.nodes.iter().filter(|node| node.selectable()) {
-                choices.push((
-                    ElementId::Name(node.id.to_string().into()),
-                    format!("{} / {}", sub.name, node.name),
-                    format!("{} · 固定订阅节点", node.protocol.to_ascii_uppercase()),
-                    RouteChoice::Node(node.id),
-                ));
-            }
-        }
-        let current_note = if matches!(dialog.route, RouteChoice::Node(_))
-            && !choices
-                .iter()
-                .any(|(_, _, _, route)| *route == dialog.route)
-        {
-            let retained = self.workspace.subscriptions.iter().find_map(|sub| {
-                sub.nodes
-                    .iter()
-                    .find(|node| {
-                        RouteChoice::Node(node.id) == dialog.route && node.revision.is_some()
-                    })
-                    .map(|node| format!("{} / {}", sub.name, node.name))
-            });
-            let preserving = dialog
-                .owner
-                .and_then(|id| self.workspace.account(id))
-                .is_some_and(|account| RouteChoice::from(account.network) == dialog.route);
-            Some(match retained {
-                Some(name) if preserving => format!("当前：{name} · 未加入代理池 · 现有绑定不变"),
-                Some(name) => format!("{name} 未加入代理池，请重新选择"),
-                None => "原订阅节点不可用 · 未切换网络".into(),
-            })
-        } else {
-            None
-        };
-        let rows = choices
-            .into_iter()
-            .enumerate()
-            .map(|(index, (id, title, detail, route))| {
-                let active = dialog.route == route;
-                div()
-                    .id(id)
-                    .px_3()
-                    .py(px(10.))
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .when(index > 0, |element| {
-                        element.border_t_1().border_color(rgb(colors().line))
-                    })
-                    .bg(rgb(if active {
-                        tone(0xF7F9FE, 0x24334F)
-                    } else {
-                        colors().panel
-                    }))
-                    .cursor_pointer()
-                    .hover(move |style| {
-                        style.bg(rgb(if active {
-                            tone(0xF7F9FE, 0x24334F)
-                        } else {
-                            tone(0xFAFAFB, 0x1D1D21)
-                        }))
-                    })
-                    .child(radio_mark(active))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(colors().text))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(colors().secondary))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .child(detail),
-                            ),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(dialog) = this.account_dialog.as_mut() {
-                            dialog.route = route;
-                            dialog.picking = false;
-                            dialog.message.clear();
-                        }
-                        cx.notify();
-                    }))
-            })
-            .collect::<Vec<_>>();
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(field_label("网络连接"))
-                    .child(link_button(
-                        "manage-proxy-pool",
-                        "管理代理池",
-                        cx.listener(|this, _, window, cx| this.open_proxy_pool(window, cx)),
-                    )),
-            )
-            .child(
-                div()
-                    .id("proxy-options")
-                    .max_h(px(232.))
-                    .overflow_y_scroll()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(rgb(tone(0xE4E4E7, 0x3F3F46)))
-                    .children(rows),
-            )
-            .when_some(current_note, |el, note| {
-                el.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(colors().secondary))
-                        .child(note),
-                )
-            })
-            .when(
-                matches!(dialog.route, RouteChoice::Pool(_) | RouteChoice::Node(_)),
-                |element| {
-                    element.child(link_button(
-                        "advanced-network",
-                        if dialog.advanced {
-                            "收起高级设置"
-                        } else {
-                            "高级设置"
-                        },
-                        cx.listener(|this, _, _, cx| {
-                            if let Some(dialog) = &mut this.account_dialog {
-                                dialog.advanced = !dialog.advanced;
-                            }
-                            cx.notify();
-                        }),
-                    ))
-                },
-            )
-            .when(
-                dialog.advanced && !matches!(dialog.route, RouteChoice::System),
-                |element| {
-                    element.child(div().mt_1().child(checkbox_row(
-                        "force-pool-proxy",
-                        "本机地址也经过此代理",
-                        dialog.force,
-                        cx.listener(|this, _, _, cx| {
-                            if let Some(dialog) = this.account_dialog.as_mut() {
-                                dialog.force = !dialog.force;
-                            }
-                            cx.notify();
-                        }),
-                    )))
-                },
-            )
-            .when(
-                self.workspace.proxy_profiles.is_empty() && self.workspace.subscriptions.is_empty(),
-                |element| {
-                    element.child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(rgb(colors().muted))
-                            .child("还没有代理。点「管理代理池」新增后，这里就可以选择。"),
-                    )
-                },
-            )
     }
 
     fn render_proxy_form(&self, dialog: &AccountDialog, cx: &Context<Self>) -> Div {
@@ -2017,9 +1586,6 @@ impl MuseWindow {
                     cx.notify();
                 }))
         };
-        let auth = dialog.advanced
-            || !dialog.user.read(cx).text().is_empty()
-            || !dialog.secret.read(cx).text().is_empty();
         div()
             .flex()
             .flex_col()
@@ -2066,33 +1632,31 @@ impl MuseWindow {
             )
             .child(
                 div()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(rgb(colors().line))
                     .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(glyph(
-                        if auth {
-                            "chevron-down"
-                        } else {
-                            "chevron-right"
-                        },
-                        14.,
-                        colors().secondary,
-                    ))
-                    .child(link_button(
-                        "pool-auth",
-                        "身份认证（可选）",
-                        cx.listener(|this, _, _, cx| {
-                            if let Some(dialog) = &mut this.account_dialog {
-                                dialog.advanced = !dialog.advanced;
-                            }
-                            cx.notify();
-                        }),
-                    )),
+                    .flex_col()
+                    .gap_3()
+                    .child(field_label("身份认证（可选）"))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(dialog_field("用户名", dialog.user.clone())),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(dialog_field("密码", dialog.secret.clone())),
+                            ),
+                    ),
             )
-            .when(auth, |el| {
-                el.child(dialog_field("用户名", dialog.user.clone()))
-                    .child(dialog_field("密码", dialog.secret.clone()))
-            })
             .child(keyboard_control(checkbox_row(
                 "dialog-force",
                 "本机地址也经过此代理",
@@ -2109,17 +1673,19 @@ impl MuseWindow {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(link_button(
+                    .child(dialog_button(
                         "dialog-paste",
                         "粘贴代理地址",
+                        ButtonKind::Secondary,
                         cx.listener(|this, _, _, cx| this.paste_dialog_proxy(cx)),
                     ))
                     .child(if dialog.pending {
                         disabled_button("测试中…")
                     } else {
-                        link_button(
+                        dialog_button(
                             "dialog-test",
-                            "测试隧道",
+                            "测试连接",
+                            ButtonKind::Secondary,
                             cx.listener(|this, _, _, cx| this.test_dialog_proxy(cx)),
                         )
                         .into_any_element()
@@ -2146,7 +1712,9 @@ impl MuseWindow {
     ) -> Stateful<Div> {
         let dialog = self.account_dialog.as_ref().unwrap();
         if let Some(screen) = dialog.screen {
-            return self.render_pool_view(screen, dialog, window, cx);
+            return self
+                .render_pool_view(screen, dialog, window, cx)
+                .children(self.render_pool_modal(window, cx));
         }
         let transition = dialog.transition;
         let exiting = transition.is_exiting();
@@ -2154,10 +1722,7 @@ impl MuseWindow {
         let (title, subtitle) = if dialog.removing {
             ("移除账号", "只从账号列表移除")
         } else if dialog.owner.is_some() {
-            (
-                "编辑账号",
-                "改名不会重新加载网页；更换网络或指纹模式会重建浏览器，登录数据保留。",
-            )
+            ("编辑账号", "管理账号资料、浏览器环境和网络连接。")
         } else {
             ("新增账号", "每个账号使用独立的浏览器环境，登录互不影响。")
         };
@@ -2235,34 +1800,60 @@ impl MuseWindow {
                     ),
             )
         } else {
-            body.child(dialog_field("账号名称", dialog.name.clone()))
-                        .when(dialog.owner.is_none(), |element| {
-                            element.child(
-                        div().flex().flex_col().gap_1()
-                            .child(dialog_field("Cookie 登录（可选）", dialog.cookie.clone()))
-                            .child(div().text_size(px(11.)).line_height(px(17.))
-                                .text_color(rgb(colors().secondary))
-                                .child("支持单账号 Cookie 文本或浏览器 JSON，留空则正常登录。"))
-                            .child(div().text_size(px(11.)).line_height(px(17.))
-                                .text_color(rgb(colors().secondary))
-                                .child("Cookie 不含代理；如原账号使用代理，请先选择同一条网络连接。")),
-                    )
-                        })
-                        .child(self.render_dialog_network(dialog, cx))
-                        .child(
-                            div().flex().flex_col().gap_2()
-                                .child(dialog_field("默认浏览器语言（留空跟随系统）", dialog.language.clone()))
-                                .child(div().text_size(px(11.)).line_height(px(17.))
-                                    .text_color(rgb(colors().secondary))
-                                    .child(format!("可选：{}", muse_core::BROWSER_LANGUAGES.join(" / "))))
-                                .child(dialog_field("时区（留空跟随系统）", dialog.timezone.clone()))
-                                .child(div().text_size(px(11.)).line_height(px(17.))
-                                    .text_color(rgb(colors().secondary))
-                                    .child(format!("可选：{}", muse_core::BROWSER_TIMEZONES.join(" / "))))
-                                .child(div().text_size(px(11.)).line_height(px(17.))
-                                    .text_color(rgb(colors().secondary))
-                                    .child("只设置语言和时区；修改后重开此账号全部标签页，保留原目录与 Cookie。不根据代理推断，也不修改 Canvas、WebGL 或浏览器身份。"))
+            body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(section_title("账号信息"))
+                    .child(dialog_field("账号名称", dialog.name.clone()))
+                    .when(dialog.owner.is_none(), |element| {
+                        element.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(dialog_field("Cookie 登录（可选）", dialog.cookie.clone()))
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(colors().muted))
+                                        .child("支持 Cookie 文本或 JSON，留空后可在网页中登录。"),
+                                ),
                         )
+                    }),
+            )
+            .child(
+                div()
+                    .p_4()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(colors().line))
+                    .bg(rgb(colors().canvas))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(section_title("浏览器环境"))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_3()
+                            .child(self.render_locale_field(LocaleField::Language, dialog, cx))
+                            .child(self.render_locale_field(LocaleField::Timezone, dialog, cx)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .line_height(px(17.))
+                            .text_color(rgb(colors().muted))
+                            .child(if dialog.owner.is_some() {
+                                "修改环境或网络后会重新打开该账号的标签页，登录状态保留。"
+                            } else {
+                                "设置应用于此账号的所有标签页，默认跟随系统。"
+                            }),
+                    ),
+            )
+            .child(self.render_dialog_network(dialog, window, cx))
         };
         let notice = (!dialog.message.is_empty()).then(|| {
             div()
@@ -2298,13 +1889,15 @@ impl MuseWindow {
             "取消",
             ButtonKind::Secondary,
             cx.listener(|this, _, window, cx| this.close_account_dialog(window, cx)),
-        );
+        )
+        .track_focus(&dialog.cancel_focus);
         let confirm = dialog_button(
             "dialog-save",
             save_label,
             save_kind,
             cx.listener(|this, _, window, cx| this.save_account_dialog(window, cx)),
         )
+        .track_focus(&dialog.save_focus)
         .into_any_element();
         let footer = div()
             .flex_none()
@@ -2329,9 +1922,17 @@ impl MuseWindow {
 
         let panel = div()
             .id("account-modal")
+            .track_focus(&dialog.form_focus)
             .size_full()
             .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.close_locale_menu(window, cx);
+                    this.close_network_picker(window, cx);
+                    cx.stop_propagation();
+                }),
+            )
             .bg(rgb(colors().panel))
             .flex()
             .flex_col()
@@ -2348,7 +1949,7 @@ impl MuseWindow {
                 .justify_center()
                 .child(crate::motion::animate(
                     panel
-                        .w(px((f32::from(viewport.width) - 32.).clamp(300., 480.)))
+                        .w(px((f32::from(viewport.width) - 32.).clamp(300., 620.)))
                         .h_auto()
                         .max_h(px(max_height))
                         .rounded(px(14.))
@@ -2422,15 +2023,6 @@ fn column(width: f32, text: impl Into<SharedString>) -> Div {
     div().w(px(width)).flex_none().child(text.into())
 }
 
-fn quiet_line(label: &'static str) -> Div {
-    div()
-        .px_2()
-        .py_2()
-        .text_size(px(crate::theme::CAPTION))
-        .text_color(rgb(colors().secondary))
-        .child(label)
-}
-
 pub(super) fn dialog_button(
     id: &'static str,
     label: impl Into<SharedString>,
@@ -2483,26 +2075,6 @@ fn link_button(
         .hover(|style| style.bg(rgb(tone(0xEEF3FE, 0x24334F))))
         .on_click(on_click)
         .child(label)
-}
-
-fn radio_mark(active: bool) -> Div {
-    div()
-        .size(px(16.))
-        .flex_none()
-        .rounded_full()
-        .border_1()
-        .border_color(rgb(if active {
-            colors().blue
-        } else {
-            tone(0xC9C9CF, 0x60606D)
-        }))
-        .bg(rgb(colors().panel))
-        .flex()
-        .items_center()
-        .justify_center()
-        .when(active, |element| {
-            element.child(div().size(px(8.)).rounded_full().bg(rgb(colors().blue)))
-        })
 }
 
 fn checkbox_row(

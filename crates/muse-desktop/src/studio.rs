@@ -178,7 +178,6 @@ pub struct Studio {
     pub entries: Vec<Entry>,
     pub conversations: Vec<Conversation>,
     pub active: uuid::Uuid,
-    pub conversations_open: bool,
     pub conversation_delete: Option<uuid::Uuid>,
     /// Own transition for switching conversations, so the account sidebar's
     /// selection does not replay its animation.
@@ -275,7 +274,6 @@ impl Studio {
             entries,
             conversations,
             active: uuid::Uuid::nil(),
-            conversations_open: true,
             conversation_delete: None,
             conversation_transition: crate::motion::TransitionState::visible(),
             expanded_prompts: HashSet::new(),

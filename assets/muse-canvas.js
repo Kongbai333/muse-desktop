@@ -2188,6 +2188,7 @@
       // Desktop integration: only explicit user generation reaches account pages.
       let saveTimer = null;
       let initialized = false;
+      let suspended = false;
       const library = {active:null, canvases:[], busy:false};
       const canvasHistories = new Map();
       const previewKey = 'muse_desktop_canvas_library_v1';
@@ -2199,14 +2200,14 @@
       const saveLabel = text => { document.getElementById('save-state').textContent = text; };
 
       function scheduleSave() {
-        if (!initialized || library.busy) return;
+        if (!initialized || library.busy || suspended) return;
         document.getElementById('canvas-empty').hidden = state.nodes.length !== 0;
         clearTimeout(saveTimer);
         saveLabel('正在保存…');
         saveTimer = setTimeout(saveNow, 250);
       }
       function saveNow() {
-        if (!initialized || library.busy) return;
+        if (!initialized || library.busy || suspended) return;
         clearTimeout(saveTimer);
         const graph = JSON.parse(serializeGraph());
         if (window.ipc) post({kind:'save', canvasId:library.active, graph});
@@ -2286,7 +2287,27 @@
       }
 
       window.museCanvasDesktop = { receive(message) {
-        if(message.kind==='theme') {
+        if(message.kind==='suspend') {
+          // 列表页不保存旧图；后台任务由原生端更新文件，重进编辑器再读取最新结果。
+          suspended=true;clearTimeout(saveTimer);canvasRenderGeneration++;
+          closePopovers();closeCanvasLibrary();
+          document.querySelectorAll('video').forEach(video=>video.pause());
+        } else if(message.kind==='requestLeave') {
+          // 返回卡片页前提交最新输入；原生端确认保存后再切换页面。
+          try {
+            if(!initialized || library.busy)throw Error('画布仍在加载，请稍后再返回');
+            if(importingFiles)throw Error('请等待媒体导入完成后再返回');
+            clearTimeout(saveTimer);
+            const graph=JSON.parse(serializeGraph());
+            setLibraryBusy(true);saveLabel('正在保存…');
+            post({kind:'leaveSave',requestId:message.requestId,canvasId:library.active,graph});
+          }catch(error){post({kind:'leaveSave',requestId:message.requestId,canvasId:library.active,error:error.message});}
+        } else if(message.kind==='leaveSaved' || message.kind==='leaveCancelled') {
+          setLibraryBusy(false);
+          if(message.kind==='leaveCancelled'){saveLabel('保存未确认，请重试');}
+          else if(message.error){saveLabel('保存失败');showToast(message.error,'error');}
+          else {saveLabel('已保存到本机');document.querySelectorAll('video').forEach(video=>video.pause());}
+        } else if(message.kind==='theme') {
           applyTheme(message.theme);
         } else if(message.kind==='canvasLoaded') {
           applyCanvasLoaded(message);
@@ -2309,6 +2330,10 @@
           const key=taskKey(message.canvasId,message.nodeId);
           const task=activeTasks.get(key);
           if(!task || task.requestId!==message.requestId)return;
+          if(suspended){
+            if(!message.running){activeTasks.delete(key);canvasHistories.delete(message.canvasId);}
+            return;
+          }
           if(message.canvasId!==library.active) {
             if(!message.running) {activeTasks.delete(key);canvasHistories.delete(message.canvasId);}
             renderCanvasLibrary();
@@ -2346,7 +2371,13 @@
         document.title=`${current?.name||'我的画布'} · Muse Canvas`;
         const list=document.getElementById('canvas-library-list');
         list.replaceChildren();
-        for(const canvas of library.canvases) {
+        // 桌面端由原生卡片页管理目录，这里只保留返回入口，避免每次任务刷新重建全部画布按钮。
+        if(window.ipc){
+          const back=document.createElement('button');back.type='button';back.className='canvas-library-row';
+          back.textContent='查看全部画布';back.addEventListener('click',()=>{closeCanvasLibrary();post({kind:'backToGallery'});});
+          list.appendChild(back);
+        }
+        for(const canvas of (window.ipc ? [] : library.canvases)) {
           const row=document.createElement('button');
           row.type='button'; row.className=`canvas-library-row ${canvas.id===library.active?'is-active':''}`;
           row.dataset.canvasId=canvas.id;
@@ -2411,7 +2442,7 @@
         return saved;
       }
       function canvasAction(action,extra={}) {
-        if(!initialized||library.busy)return;
+        if(!initialized||library.busy||suspended)return;
         if(importingFiles||pendingAssets.size){showToast('媒体正在保存，请稍后切换画布');return;}
         clearTimeout(saveTimer);
         const graph=JSON.parse(serializeGraph());
@@ -2440,7 +2471,10 @@
         } catch(error) {setLibraryBusy(false);showToast(error.message,'error');}
       }
 
-      function applyCanvasLoaded(message) {
+      let canvasRenderGeneration=0;
+      async function applyCanvasLoaded(message) {
+        const generation=++canvasRenderGeneration;
+        suspended=false;
         try {
           const graph=validateGraph(message.graph);
           if(!message.library?.canvases?.some(c=>c.id===message.canvasId))throw Error('画布列表无效');
@@ -2458,17 +2492,22 @@
             activeTasks.clear();
             for(const task of message.tasks)activeTasks.set(taskKey(task.canvasId,task.nodeId),task);
           }
-          const switching=!initialized||previous!==library.active;
+          const switching=Boolean(message.force)||!initialized||previous!==library.active;
           if(switching) {
-            initialized=false;closePopovers();state.selectedIds.clear();
+            initialized=false;setLibraryBusy(true);closePopovers();state.selectedIds.clear();
             state.nodes=graph.nodes;state.connections=graph.connections;state.nextZ=Math.max(10,...state.nodes.map(n=>n.z||10));
             nodesLayer.replaceChildren();
-            state.nodes.forEach(node=>{
+            // 每批绘制少量节点，避免大画布一次性占满页面线程。
+            for(let index=0;index<state.nodes.length;index++){
+              if(generation!==canvasRenderGeneration)return;
+              const node=state.nodes[index];
               const task=activeTasks.get(taskKey(library.active,node.id));
               if(task?.requestId===node.requestId){node.isGenerating=true;node.genStage='生成任务进行中…';}
               if(!node.accountId||node.accountId==='acc_pro')node.accountId=state.accounts[0]?.id||'';
               renderNode(node);
-            });
+              if(index%16===15){saveLabel(`正在加载 ${index+1} / ${state.nodes.length}`);await new Promise(resolve=>setTimeout(resolve,0));}
+            }
+            if(generation!==canvasRenderGeneration)return;
             const view=message.graph.viewport;
             if(view&&Number.isFinite(view.x)&&Number.isFinite(view.y)&&Number.isFinite(view.scale)) {
               state.viewport={x:clamp(view.x,-1000000,1000000),y:clamp(view.y,-1000000,1000000),scale:clamp(view.scale,state.minScale,state.maxScale)};applyViewport();
@@ -2478,11 +2517,18 @@
             renderEdges();updateFloatingUI();drawMinimap();updateHistoryButtons();
           }
           for(const id of canvasHistories.keys())if(!library.canvases.some(c=>c.id===id))canvasHistories.delete(id);
+          // 仅保留最近几个画布的撤销栈，目录数量不会线性增加内存占用。
+          while(canvasHistories.size>5)canvasHistories.delete(canvasHistories.keys().next().value);
           initialized=true;setLibraryBusy(false);renderCanvasLibrary();closeCanvasLibrary();
           document.getElementById('canvas-empty').hidden=state.nodes.length!==0;
           saveLabel(window.ipc?'已保存到本机':'预览 · 已保存');
           if(message.error)showToast(message.error,'error');
-        } catch(error) {setLibraryBusy(false);saveLabel('读取失败');showToast(error.message||'画布读取失败，未替换当前内容','error');}
+          post({kind:'canvasRendered',canvasId:library.active,loadToken:message.loadToken});
+        } catch(error) {
+          if(generation!==canvasRenderGeneration)return;
+          setLibraryBusy(false);saveLabel('读取失败');showToast(error.message||'画布读取失败，未替换当前内容','error');
+          post({kind:'canvasRendered',canvasId:message.canvasId,loadToken:message.loadToken,error:error.message||'画布读取失败'});
+        }
       }
 
       function applyTheme(theme) {

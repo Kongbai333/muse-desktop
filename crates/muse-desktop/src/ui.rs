@@ -16,7 +16,6 @@ use wry::{
     Rect,
     dpi::{LogicalPosition, LogicalSize},
 };
-
 actions!(
     muse,
     [
@@ -37,7 +36,6 @@ actions!(
         CopyStudioImage
     ]
 );
-
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         crate::platform::key_binding("alt-left", Back, Some("Muse")),
@@ -51,7 +49,6 @@ pub fn bind_keys(cx: &mut App) {
         crate::platform::key_binding("escape", CancelAccountDialog, Some("AccountDialog")),
         crate::platform::key_binding("escape", CancelAccountDialog, Some("CookieDialog")),
         crate::platform::key_binding("escape", CancelAccountDialog, Some("TransferDialog")),
-        crate::platform::key_binding("escape", CancelAccountDialog, Some("UpdateDialog")),
         crate::platform::key_binding("ctrl-enter", SaveAccountDialog, Some("TransferDialog")),
         crate::platform::key_binding("escape", CancelAccountDialog, Some("AccountContext")),
         crate::platform::key_binding("ctrl-enter", SaveAccountDialog, Some("AccountDialog")),
@@ -62,7 +59,6 @@ pub fn bind_keys(cx: &mut App) {
         crate::platform::key_binding("ctrl-c", CopyStudioImage, Some("Muse")),
     ]);
 }
-
 /// Invite counts are re-read on this cadence for every running account.
 const INVITE_EVERY: Duration = Duration::from_secs(30 * 60);
 /// When a read could not run (page busy, user active, popover not found).
@@ -70,7 +66,6 @@ const INVITE_RETRY: Duration = Duration::from_secs(5 * 60);
 const INVITE_TIMEOUT: Duration = Duration::from_secs(25);
 /// Hidden, idle account pages are suspended after this long.
 const SLEEP_AFTER_MS: u64 = 10 * 60 * 1000;
-
 struct Smoke {
     stage: u8,
     started: Instant,
@@ -83,13 +78,11 @@ struct Smoke {
     edit_count: usize,
     paint_started: Option<Instant>,
 }
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InspectorSection {
     Account,
     Proxy,
 }
-
 pub struct MuseWindow {
     workspace: Workspace,
     browsers: BrowserPool,
@@ -112,8 +105,19 @@ pub struct MuseWindow {
     show_start_page: bool,
     canvas_open: bool,
     canvas: Option<crate::canvas_host::CanvasHost>,
+    canvas_gallery: canvas_gallery::CanvasGallery,
     sidebar: crate::sidebar_state::SidebarState,
     sidebar_motion: crate::motion::MotionValue,
+    shell: crate::shell_state::ShellState,
+    navigation_motion: crate::motion::MotionValue,
+    navigation_selection: crate::motion::MotionValue,
+    account_selection: crate::motion::MotionValue,
+    account_selection_ready: bool,
+    account_section_motion: HashMap<Option<uuid::Uuid>, crate::motion::MotionValue>,
+    account_search: Entity<TextInput>,
+    account_scroll: ScrollHandle,
+    pool_parked: Option<account_dialog::AccountDialog>,
+    pool_host_window: Option<AnyWindowHandle>,
     sidebar_dragging: bool,
     account_groups: crate::account_groups::AccountGroups,
     account_group_error: Option<String>,
@@ -163,9 +167,7 @@ pub struct MuseWindow {
     transfer_dialog: Option<transfer_ui::TransferDialog>,
     cookie_logins: HashMap<AccountId, (muse_core::BrowserIdentity, Instant)>,
     account_context: Option<(AccountId, gpui::Point<Pixels>, TransitionState)>,
-    updates: update_ui::UpdateUi,
 }
-
 impl MuseWindow {
     pub fn new(
         data_dir: PathBuf,
@@ -215,6 +217,13 @@ impl MuseWindow {
             .map(|a| a.name.as_str())
             .unwrap_or("");
         let account_name = cx.new(|cx| TextInput::new(name, cx));
+        let account_search = cx.new(|cx| {
+            let mut input = TextInput::new("", cx);
+            input.set_placeholder("搜索账号或代理…");
+            input.set_font_size(13.);
+            input
+        });
+        cx.observe(&account_search, |_, _, cx| cx.notify()).detach();
         let (sender, receiver) = mpsc::channel();
         let first_identity = workspace.active_browser_identity();
         let smoke = smoke.then(|| {
@@ -269,12 +278,26 @@ impl MuseWindow {
         cx.defer_in(window, |this, window, cx| {
             this.refresh_proxy_editor(cx);
             this.capture_window(window);
+            if this.shell_page() == crate::shell_state::Page::Proxies {
+                this.enter_embedded_pool(window, cx);
+            }
             this.ensure_active(window);
             if this.smoke.is_none() {
-                if std::env::args().any(|arg| arg == "--proxy-settings") {
-                    this.open_proxy_pool(window, cx);
-                } else if std::env::args().any(|arg| arg == "--account-settings") {
+                let arguments = std::env::args().collect::<Vec<_>>();
+                let option = |flag: &str| {
+                    arguments
+                        .windows(2)
+                        .find(|pair| pair[0] == flag)
+                        .map(|pair| pair[1].as_str())
+                        .unwrap_or_default()
+                };
+                if arguments.iter().any(|arg| arg == "--proxy-settings") {
+                    this.open_proxy_location(option("--proxy-settings"), window, cx);
+                } else if arguments.iter().any(|arg| arg == "--account-settings") {
                     this.open_account_dialog(this.workspace.active_account_id(), false, window, cx);
+                    if option("--account-settings") == "network" {
+                        this.open_account_network(window, cx);
+                    }
                 }
             }
             this.persist();
@@ -286,7 +309,9 @@ impl MuseWindow {
             Ok(caption) => (Some(caption), None),
             Err(error) => (None, Some(error)),
         };
-        let sidebar = crate::sidebar_state::SidebarState::load(&data_dir);
+        let mut sidebar = crate::sidebar_state::SidebarState::load(&data_dir);
+        let shell = crate::shell_state::ShellState::load(&data_dir);
+        sidebar.width = shell.account_width;
         let (account_groups, account_group_error) =
             match crate::account_groups::AccountGroups::load(&data_dir) {
                 Ok(groups) => (groups, None),
@@ -294,7 +319,12 @@ impl MuseWindow {
             };
         let motion_policy = crate::motion::MotionPolicy::system();
         let motion_started = Instant::now();
-        let sidebar_extent = sidebar.preferred_extent();
+        let sidebar_extent = sidebar.width + crate::sidebar_state::DIVIDER;
+        let navigation_width = if shell.collapsed {
+            crate::theme::NAVIGATION_COMPACT
+        } else {
+            crate::theme::NAVIGATION
+        };
         let sidebar_motion =
             crate::motion::MotionValue::new(sidebar_extent, sidebar_extent, motion_started, None);
         let inspector_motion = crate::motion::MotionValue::new(0., 0., motion_started, None);
@@ -342,8 +372,7 @@ impl MuseWindow {
                 );
             }
         }
-        let updates =
-            update_ui::UpdateUi::new(&data_dir, diagnostic_home.is_none() && smoke.is_none());
+        let canvas_gallery = canvas_gallery::CanvasGallery::new(cx);
         Self {
             workspace,
             browsers: BrowserPool::new(sender, data_dir.clone(), display),
@@ -376,12 +405,28 @@ impl MuseWindow {
             ready_pages: HashMap::new(),
             smoke,
             _bounds_observer: observer,
-            show_start_page: diagnostic_home.is_none(),
-            canvas_open: diagnostic_home.is_none()
-                && !std::env::args().any(|a| a == "--studio-layout-check"),
+            show_start_page: crate::shell_state::Page::launch()
+                != crate::shell_state::Page::Browser,
+            canvas_open: crate::shell_state::Page::launch() == crate::shell_state::Page::Canvas,
             canvas: None,
+            canvas_gallery,
             sidebar,
             sidebar_motion,
+            shell,
+            navigation_motion: crate::motion::MotionValue::new(
+                navigation_width,
+                navigation_width,
+                motion_started,
+                None,
+            ),
+            navigation_selection: crate::motion::MotionValue::new(0., 0., motion_started, None),
+            account_selection: crate::motion::MotionValue::new(0., 0., motion_started, None),
+            account_selection_ready: false,
+            account_section_motion: HashMap::new(),
+            account_search,
+            account_scroll: ScrollHandle::default(),
+            pool_parked: None,
+            pool_host_window: Some(window.window_handle()),
             sidebar_dragging: false,
             account_groups,
             account_group_error,
@@ -425,10 +470,8 @@ impl MuseWindow {
             transfer_dialog: None,
             cookie_logins: HashMap::new(),
             account_context: None,
-            updates,
         }
     }
-
     fn capture_window(&mut self, window: &Window) {
         if crate::windows_host::is_minimized(window) {
             return;
@@ -439,7 +482,6 @@ impl MuseWindow {
             self.pending_window_save = Some(Instant::now());
         }
     }
-
     fn persist_window(&mut self) {
         if let Err(error) = self.sidebar.save(&self.data_dir) {
             self.status = error;
@@ -451,13 +493,11 @@ impl MuseWindow {
         }
         self.pending_window_save = None;
     }
-
     pub(super) fn proxy_drawer_visible(&self) -> bool {
         self.account_dialog
             .as_ref()
             .is_some_and(|dialog| dialog.is_drawer())
     }
-
     pub(super) fn inspector_target(&self) -> f32 {
         if self.inspector_open {
             crate::theme::INSPECTOR
@@ -465,13 +505,11 @@ impl MuseWindow {
             0.
         }
     }
-
     /// Blocking dialogs and menus may use a still frame. Lightweight account
     /// hover cards instead occlude only their own footprint and keep the page live.
     fn page_frozen(&self) -> bool {
         !self.show_start_page && self.has_browser_overlay() && !self.proxy_drawer_visible()
     }
-
     pub(super) fn sync_detail_occlusion(&self, window: &Window) {
         use wry::WebViewExtWindows;
         let target =
@@ -494,7 +532,6 @@ impl MuseWindow {
             let _ = occlusion.place(window, bounds);
         }
     }
-
     /// Captures the active page in the background while nothing covers it.
     /// Called while the pointer moves over the sidebar, where every menu and
     /// dialog is opened from; throttled to one capture every 1.5 seconds.
@@ -523,7 +560,6 @@ impl MuseWindow {
             self.snapshot_request = Some((self.snapshot_counter, tab, Instant::now()));
         }
     }
-
     /// Picks the frame that stands in for the page as soon as an overlay opens.
     /// The live page is hidden at once, so nothing is ever drawn over a menu.
     pub(super) fn ensure_page_freeze(&mut self) {
@@ -546,7 +582,6 @@ impl MuseWindow {
             .filter(|(shot, _, at)| Some(*shot) == tab && at.elapsed() < Duration::from_secs(15))
             .map(|(shot, image, _)| (*shot, image.clone()));
     }
-
     pub(super) fn frozen_page(&self) -> Option<std::sync::Arc<RenderImage>> {
         let tab = self.workspace.active_browser_identity()?.tab_id;
         self.freeze_frame
@@ -554,7 +589,6 @@ impl MuseWindow {
             .filter(|(frozen, _)| self.page_frozen() && *frozen == tab)
             .map(|(_, image)| image.clone())
     }
-
     fn visible_browser_identity(&self) -> Option<muse_core::BrowserIdentity> {
         if self.show_start_page || self.page_frozen() {
             None
@@ -562,20 +596,16 @@ impl MuseWindow {
             self.workspace.active_browser_identity()
         }
     }
-
     fn has_browser_overlay(&self) -> bool {
-        self.updates.open
+        (self.pool_window.is_none() && self.pool_modal_open())
             || (self.account_dialog.is_some() && !self.proxy_drawer_visible())
             || self.transfer_dialog.is_some()
             || self.cookie_dialog.is_some()
             || self.account_context.is_some()
             || self.group_dialog.is_some()
     }
-
     fn dismiss_browser_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.updates.open {
-            self.close_updates(window, cx);
-        } else if self.transfer_dialog.is_some() {
+        if self.transfer_dialog.is_some() {
             self.close_transfer(window, cx);
         } else if self.account_dialog.is_some() {
             self.close_account_dialog(window, cx);
@@ -587,7 +617,6 @@ impl MuseWindow {
             self.dismiss_account_context(window, cx);
         }
     }
-
     fn schedule_overlay_removal(
         &mut self,
         kind: MotionKind,
@@ -619,43 +648,62 @@ impl MuseWindow {
         }
         cx.notify();
     }
-
     fn browser_bounds(&self, window: &Window) -> Rect {
         Self::browser_rect(self.chrome_layout(window, Instant::now()))
     }
-
     fn chrome_layout(&self, window: &Window, now: Instant) -> crate::theme::ChromeLayout {
         let size = window.viewport_size();
-        crate::theme::ChromeLayout::at_motion_frame(
-            f32::from(size.width),
-            f32::from(size.height),
-            &self.sidebar_motion,
-            &self.inspector_motion,
-            now,
-        )
+        let width = f32::from(size.width);
+        let navigation_width = self.navigation_motion.value_at(now);
+        let inspector_width = self.inspector_motion.value_at(now);
+        let accounts = self.sidebar_motion.value_at(now).min(
+            (width - navigation_width - inspector_width - crate::theme::MIN_BROWSER_WIDTH).max(0.),
+        );
+        let left = navigation_width + accounts;
+        let top = crate::theme::TITLEBAR + crate::theme::TABS + crate::theme::TOOLBAR;
+        crate::theme::ChromeLayout {
+            navigation_width,
+            left,
+            top,
+            width: (width - left - inspector_width).max(1.),
+            height: (f32::from(size.height) - top - crate::theme::STATUS).max(1.),
+            inspector_width,
+        }
     }
-
     fn browser_rect(geometry: crate::theme::ChromeLayout) -> Rect {
         Rect {
             position: LogicalPosition::new(geometry.left as f64, geometry.top as f64).into(),
             size: LogicalSize::new(geometry.width as f64, geometry.height as f64).into(),
         }
     }
-
     fn animate_chrome_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.retarget_panel_layout(self.motion_policy.duration(MotionKind::Layout));
         self.ensure_active(window);
         cx.notify();
     }
-
     fn retarget_panel_layout(&mut self, duration: Option<Duration>) {
         let now = Instant::now();
-        self.sidebar_motion
-            .retarget(self.sidebar.preferred_extent(), now, duration);
+        self.sidebar_motion.retarget(
+            if self.show_start_page {
+                0.
+            } else {
+                self.sidebar.width + crate::sidebar_state::DIVIDER
+            },
+            now,
+            duration,
+        );
+        self.navigation_motion.retarget(
+            if self.shell.collapsed {
+                crate::theme::NAVIGATION_COMPACT
+            } else {
+                crate::theme::NAVIGATION
+            },
+            now,
+            duration,
+        );
         let target = self.inspector_target();
         self.inspector_motion.retarget(target, now, duration);
     }
-
     fn persist(&mut self) {
         if self.transfer_commit_pending() {
             return;
@@ -667,13 +715,11 @@ impl MuseWindow {
         }
         self.pending_save = None;
     }
-
     fn persist_display(&mut self) {
         if let Err(error) = self.display.save(&self.data_dir) {
             self.status = error;
         }
     }
-
     /// Read the actual native factor, including browser-handled Ctrl + wheel.
     fn capture_page_zoom(&mut self) -> bool {
         let Some(identity) = self.workspace.active_browser_identity() else {
@@ -689,14 +735,12 @@ impl MuseWindow {
         self.persist_display();
         true
     }
-
     fn system_theme(window: &Window) -> muse_core::ThemeMode {
         match window.appearance() {
             WindowAppearance::Dark | WindowAppearance::VibrantDark => muse_core::ThemeMode::Dark,
             _ => muse_core::ThemeMode::Light,
         }
     }
-
     fn set_theme(
         &mut self,
         choice: Option<muse_core::ThemeMode>,
@@ -709,7 +753,7 @@ impl MuseWindow {
         }
         self.display.follow_system_theme = choice.is_none();
         self.display.theme = mode;
-        crate::theme::set_mode(mode);
+        crate::theme::animate_mode(mode, self.motion_policy.duration(MotionKind::Modal));
         self.status = match mode {
             muse_core::ThemeMode::Light => "已切换到白天模式",
             muse_core::ThemeMode::Dark => "已切换到晚上模式",
@@ -728,7 +772,6 @@ impl MuseWindow {
         window.refresh();
         cx.notify();
     }
-
     fn ensure_active(&mut self, window: &Window) {
         if !self.save_enabled {
             self.browsers
@@ -767,7 +810,6 @@ impl MuseWindow {
         self.browsers
             .sync_visibility(self.visible_browser_identity(), self.browser_bounds(window));
     }
-
     fn retry_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(identity) = self.workspace.active_browser_identity() {
             crate::proxy_trace::action(
@@ -790,7 +832,6 @@ impl MuseWindow {
         }
         cx.notify();
     }
-
     fn sync_fields(&mut self, cx: &mut Context<Self>) {
         if let Some(account) = self.workspace.active_account() {
             let name = account.name.clone();
@@ -807,7 +848,6 @@ impl MuseWindow {
             self.refresh_proxy_editor(cx);
         }
     }
-
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_untethered_account_detail(window, cx);
         let committing = self.transfer_commit_pending();
@@ -816,7 +856,6 @@ impl MuseWindow {
             return;
         }
         let mut changed = self.poll_proxy_editor(cx);
-        changed |= self.poll_updates(window, cx);
         changed |= self.poll_account_dialog(cx);
         let zoom_changed = self.browsers.zoom_changed(
             self.visible_browser_identity()
@@ -1265,7 +1304,6 @@ impl MuseWindow {
             cx.notify();
         }
     }
-
     fn refresh_current_quota(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.workspace.active_account_id() {
             self.refresh_account(id, window, cx);
@@ -1366,7 +1404,6 @@ impl MuseWindow {
             }
         }
     }
-
     fn refresh_account(&mut self, id: AccountId, window: &mut Window, cx: &mut Context<Self>) {
         if self
             .refresh_accounts
@@ -1399,12 +1436,29 @@ impl MuseWindow {
         }
         cx.notify();
     }
-
     fn command(&mut self, command: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if command == "accounts" {
+            self.focus_account_search(window, cx);
+            return;
+        }
+        if let Some(index) = command
+            .strip_prefix("account-")
+            .and_then(|n| n.parse::<usize>().ok())
+            .filter(|n| (1..=9).contains(n))
+        {
+            if !self.has_browser_overlay() && !self.show_start_page {
+                self.select_shell_account_number(index, window, cx);
+            }
+            return;
+        }
         if self.has_browser_overlay() || (self.show_start_page && command.starts_with("zoom")) {
             return;
         }
         if self.show_start_page {
+            if self.shell_page() == crate::shell_state::Page::Proxies {
+                self.park_embedded_pool();
+            }
+            self.shell.page = crate::shell_state::Page::Browser;
             self.navigation_transition = TransitionState::entering();
             self.show_start_page = false;
             self.sync_fields(cx);
@@ -1482,7 +1536,6 @@ impl MuseWindow {
         }
         cx.notify();
     }
-
     fn zoom_in(&mut self, _: &ZoomIn, window: &mut Window, cx: &mut Context<Self>) {
         if self.studio.viewer.is_some() {
             self.step_studio_zoom(1, cx);
@@ -1514,7 +1567,6 @@ impl MuseWindow {
             self.copy_studio_image(id, window, cx);
         }
     }
-
     fn back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
         self.command("back", window, cx);
     }
@@ -1530,8 +1582,17 @@ impl MuseWindow {
     fn focus_address(&mut self, _: &FocusAddress, window: &mut Window, cx: &mut Context<Self>) {
         self.command("address", window, cx);
     }
-
     fn submit_address(&mut self, _: &SubmitAddress, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_browser_overlay() && self.account_search.read(cx).is_focused(window) {
+            let id = self
+                .filtered_shell_accounts(cx)
+                .first()
+                .map(|account| account.id);
+            if let Some(id) = id {
+                self.select_account(id, window, cx);
+            }
+            return;
+        }
         if self.group_dialog.is_some() {
             self.submit_group_dialog(window, cx);
             return;
@@ -1575,7 +1636,6 @@ impl MuseWindow {
         }
         cx.notify();
     }
-
     fn add_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = self
             .workspace
@@ -1588,17 +1648,19 @@ impl MuseWindow {
         }
         self.select_account(id, window, cx);
     }
-
     fn select_account(&mut self, id: AccountId, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_browser_overlay() {
             return;
         }
         self.clear_account_detail(cx);
         self.capture_page_zoom();
-        if self.show_start_page || self.workspace.active_account_id() != Some(id) {
-            self.navigation_transition = crate::motion::TransitionState::entering();
+        if self.shell_page() == crate::shell_state::Page::Proxies {
+            self.park_embedded_pool();
         }
+        self.shell.page = crate::shell_state::Page::Browser;
         self.show_start_page = false;
+        self.canvas_open = false;
+        self.retarget_panel_layout(self.motion_policy.duration(MotionKind::Layout));
         let _ = self.workspace.select_account(id);
         if let Some(identity) = self.workspace.active_browser_identity() {
             crate::proxy_trace::action(
@@ -1613,12 +1675,15 @@ impl MuseWindow {
         self.persist();
         cx.notify();
     }
-
     fn new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_browser_overlay() {
             return;
         }
         self.capture_page_zoom();
+        if self.shell_page() == crate::shell_state::Page::Proxies {
+            self.park_embedded_pool();
+        }
+        self.shell.page = crate::shell_state::Page::Browser;
         self.navigation_transition = crate::motion::TransitionState::entering();
         self.show_start_page = false;
         if let Some(account) = self.workspace.active_account_id() {
@@ -1631,7 +1696,6 @@ impl MuseWindow {
             cx.notify();
         }
     }
-
     fn close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_browser_overlay() {
             return;
@@ -1640,7 +1704,6 @@ impl MuseWindow {
             self.close_tab_id(identity.tab_id, window, cx);
         }
     }
-
     fn close_tab_id(&mut self, id: muse_core::TabId, window: &mut Window, cx: &mut Context<Self>) {
         self.capture_page_zoom();
         if self
@@ -1667,7 +1730,6 @@ impl MuseWindow {
         self.persist();
         cx.notify();
     }
-
     fn remove_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.workspace.active_account_id() else {
             return;
@@ -1689,7 +1751,6 @@ impl MuseWindow {
         self.persist();
         cx.notify();
     }
-
     fn advance_smoke(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(mut smoke) = self.smoke.take() else {
             return;
@@ -1852,19 +1913,29 @@ impl MuseWindow {
                     .all(|a| a.quota.remaining_ratio().is_none());
                 let shared = self.markers.get(&smoke.first) == smoke.first_marker.as_ref();
                 let mut follows_panels = true;
+                // 新外壳收起主导航，浏览器的账号栏保持显示；诊断沿用真实布局入口。
                 // 在诊断窗口模拟关闭动画，不改 Windows 的全局设置。
                 let system_motion = self.motion_policy;
+                let navigation_collapsed = self.shell.collapsed;
                 self.motion_policy = crate::motion::MotionPolicy::from_setting(Some(false));
                 for (sidebar, inspector) in
                     [(true, false), (false, false), (true, true), (false, true)]
                 {
-                    self.sidebar.collapsed = !sidebar;
+                    self.shell.collapsed = !sidebar;
                     self.inspector_open = inspector;
                     self.animate_chrome_layout(window, cx);
                     let now = Instant::now();
                     follows_panels &= !self.sidebar_motion.is_animating(now)
+                        && !self.navigation_motion.is_animating(now)
                         && !self.inspector_motion.is_animating(now)
-                        && self.sidebar_motion.value_at(now) == self.sidebar.preferred_extent()
+                        && self.sidebar_motion.value_at(now)
+                            == self.sidebar.width + crate::sidebar_state::DIVIDER
+                        && self.navigation_motion.value_at(now)
+                            == if sidebar {
+                                crate::theme::NAVIGATION
+                            } else {
+                                crate::theme::NAVIGATION_COMPACT
+                            }
                         && self.inspector_motion.value_at(now)
                             == if inspector {
                                 crate::theme::INSPECTOR
@@ -1891,7 +1962,7 @@ impl MuseWindow {
                     });
                 }
                 self.motion_policy = system_motion;
-                self.sidebar.collapsed = false;
+                self.shell.collapsed = navigation_collapsed;
                 self.inspector_open = false;
                 self.retarget_panel_layout(None);
                 self.show_start_page = true;
@@ -2128,29 +2199,32 @@ impl MuseWindow {
         self.smoke = Some(smoke);
     }
 }
-
-#[path = "chrome.rs"]
-mod chrome;
-
-#[path = "proxy_editor.rs"]
-mod proxy_editor;
-
 #[path = "account_cards.rs"]
 mod account_cards;
 #[path = "account_dialog.rs"]
 mod account_dialog;
+#[path = "canvas_gallery.rs"]
+mod canvas_gallery;
 #[path = "canvas_ui.rs"]
 mod canvas_ui;
+#[path = "chrome.rs"]
+mod chrome;
 #[path = "cookie_ui.rs"]
 mod cookie_ui;
 #[path = "group_ui.rs"]
 mod group_ui;
+#[path = "proxy_editor.rs"]
+mod proxy_editor;
+#[path = "shell_ui.rs"]
+mod shell_ui;
 #[path = "studio_composer.rs"]
 mod studio_composer;
 #[path = "studio_jobs.rs"]
 mod studio_jobs;
 #[path = "studio_media.rs"]
 mod studio_media;
+#[path = "studio_shell.rs"]
+mod studio_shell;
 #[path = "studio_transcript.rs"]
 mod studio_transcript;
 #[path = "studio_ui.rs"]
@@ -2159,5 +2233,3 @@ mod studio_ui;
 mod transfer_smoke;
 #[path = "transfer_ui.rs"]
 mod transfer_ui;
-#[path = "update_ui.rs"]
-mod update_ui;

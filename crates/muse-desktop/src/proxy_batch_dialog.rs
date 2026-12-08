@@ -120,7 +120,11 @@ impl MuseWindow {
                 None => None,
             };
             let _ = this.update_in(cx, |this, _, cx| {
-                let Some(dialog) = this.account_dialog.as_mut() else {
+                let Some(dialog) = this
+                    .account_dialog
+                    .as_mut()
+                    .filter(|dialog| !dialog.transition.is_exiting())
+                else {
                     return;
                 };
                 let Some(batch) = dialog.batch.as_mut().filter(|b| b.id == id) else {
@@ -159,6 +163,7 @@ impl MuseWindow {
             Ok((imported, duplicates)) => {
                 self.show_proxy_pool_screen(PoolScreen::List, window, cx);
                 if let Some(dialog) = self.account_dialog.as_mut() {
+                    let dialog = dialog.pool_list_mut();
                     dialog.test_ok = Some(true);
                     dialog.message = format!(
                         "已导入 {imported} 个代理；跳过重复 {duplicates} 项、错误 {errors} 项。未更改账号绑定。"

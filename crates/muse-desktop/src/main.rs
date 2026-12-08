@@ -33,6 +33,7 @@ mod proxy_trace;
 mod secrets;
 mod session_guard;
 mod session_probe;
+mod shell_state;
 mod sidebar_state;
 mod site_avatar;
 mod studio;

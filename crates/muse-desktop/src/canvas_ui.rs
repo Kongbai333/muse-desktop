@@ -1,22 +1,26 @@
 //! Bridge the canvas to the existing account-bound studio queue.
 use super::*;
 use crate::{
-    canvas_host::{self, CanvasHost},
+    canvas_host,
     studio::{self, Entry, Job, Mode, Phase},
 };
 use serde_json::{Value, json};
 
 impl MuseWindow {
-    fn canvas_bounds(&self, window: &Window) -> Rect {
+    pub(super) fn canvas_bounds(&self, window: &Window) -> Rect {
         let layout = self.chrome_layout(window, Instant::now());
         Rect {
-            position: LogicalPosition::new(layout.left as f64, crate::theme::TITLEBAR as f64)
-                .into(),
+            position: LogicalPosition::new(
+                layout.left as f64,
+                (crate::theme::TITLEBAR + super::canvas_gallery::CANVAS_HEADER) as f64,
+            )
+            .into(),
             size: LogicalSize::new(
                 layout.width.max(1.) as f64,
                 (f32::from(window.viewport_size().height)
                     - crate::theme::TITLEBAR
-                    - crate::theme::STATUS)
+                    - crate::theme::STATUS
+                    - super::canvas_gallery::CANVAS_HEADER)
                     .max(1.) as f64,
             )
             .into(),
@@ -27,6 +31,9 @@ impl MuseWindow {
         let bounds = self.canvas_bounds(window);
         let visible = self.show_start_page
             && self.canvas_open
+            && self.canvas_gallery.editor
+            && self.canvas_gallery.loaded
+            && !self.canvas_gallery.opening
             && !self.has_browser_overlay()
             && self.studio.viewer.is_none();
         if let Some(canvas) = &mut self.canvas {
@@ -36,21 +43,14 @@ impl MuseWindow {
     }
 
     pub(super) fn tick_canvas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.canvas.is_none() && self.canvas_open && self.show_start_page {
-            match CanvasHost::new(
-                window,
-                &self.data_dir,
-                self.canvas_bounds(window),
-                self.display.theme,
-            ) {
-                Ok(canvas) => self.canvas = Some(canvas),
-                Err(error) => {
-                    self.canvas_open = false;
-                    self.status = error;
-                    cx.notify();
-                }
-            }
+        if self.canvas_open
+            && self.show_start_page
+            && self.canvas_gallery.library.is_none()
+            && self.canvas_gallery.error.is_empty()
+        {
+            self.ensure_canvas_library(cx);
         }
+        self.poll_canvas_library(window, cx);
         let messages = self
             .canvas
             .as_ref()
@@ -65,21 +65,77 @@ impl MuseWindow {
                         canvas.last_results.clear();
                         canvas.sync_theme(self.display.theme, true);
                     }
-                    self.send_canvas_loaded(None);
+                    self.send_prepared_canvas();
                 }
-                "canvasAction" => self.handle_canvas_action(&message, cx),
+                "canvasRendered" => {
+                    if self.canvas_gallery.editor
+                        && (self.canvas_gallery.opening || self.canvas_gallery.loaded)
+                        && self.canvas_gallery.prepared.is_none()
+                        && canvas_id(&message).ok() == self.canvas_gallery.target
+                        && (message["loadToken"].as_u64() == Some(self.canvas_gallery.load_token())
+                            || (!self.canvas_gallery.opening && message["loadToken"].is_null()))
+                    {
+                        self.canvas_gallery.opening = false;
+                        self.canvas_gallery.started = None;
+                        self.canvas_gallery.loaded = message["error"].as_str().is_none();
+                        self.canvas_gallery.error =
+                            message["error"].as_str().unwrap_or_default().to_owned();
+                        cx.notify();
+                    }
+                }
+                "leaveSave" => {
+                    let request =
+                        serde_json::from_value::<uuid::Uuid>(message["requestId"].clone()).ok();
+                    if let Some((expected, destination, _)) = self.canvas_gallery.leave
+                        && request == Some(expected)
+                    {
+                        let result = (|| -> Result<(), String> {
+                            if let Some(error) = message["error"].as_str() {
+                                return Err(error.into());
+                            }
+                            if !self.save_enabled {
+                                return Err("本地配置不可写，未离开画布".into());
+                            }
+                            let id = canvas_id(&message)?;
+                            let canvas = self.canvas.as_ref().ok_or("画布尚未就绪")?;
+                            if canvas.library.active != id {
+                                return Err("当前画布已变化，请重试".into());
+                            }
+                            canvas
+                                .library
+                                .save_graph(&self.data_dir, id, &message["graph"])
+                        })();
+                        self.canvas_reply(json!({"kind":"leaveSaved","requestId":expected,"error":result.as_ref().err()}));
+                        if let Err(error) = result {
+                            self.canvas_gallery.leave = None;
+                            self.canvas_gallery.error = error;
+                            cx.notify();
+                        } else {
+                            self.finish_canvas_leave(destination, window, cx);
+                        }
+                    }
+                }
+                "canvasAction" => self.handle_canvas_action(&message, window, cx),
                 "studio" => {
                     if let Ok(id) = canvas_id(&message) {
                         if self.studio.conversations.iter().any(|c| c.id == id) {
                             self.studio.select_conversation(id);
                         }
                     }
-                    self.canvas_open = false;
-                    self.sync_canvas(window);
-                    window.focus(&self.focus);
-                    cx.notify();
+                    self.request_canvas_leave(Some(crate::shell_state::Page::Studio), window, cx);
                 }
+                "backToGallery" => self.request_canvas_leave(None, window, cx),
                 "save" => {
+                    // 隐藏或加载中的旧页面不能覆盖最新画布内容。
+                    if !self.canvas_gallery.editor
+                        || !self.canvas_gallery.loaded
+                        || self.canvas_gallery.opening
+                        || self.canvas.as_ref().is_none_or(|canvas| {
+                            Some(canvas.library.active) != canvas_id(&message).ok()
+                        })
+                    {
+                        continue;
+                    }
                     let result = if self.save_enabled {
                         canvas_id(&message).and_then(|id| {
                             self.canvas
@@ -181,6 +237,12 @@ impl MuseWindow {
                 .evaluate_script(&format!("window.museCanvasDesktop?.receive({accounts})"));
             canvas.accounts = accounts;
         }
+        if self.canvas_gallery.opening
+            || self.canvas_gallery.loading_graph()
+            || self.canvas_gallery.leave.is_some()
+        {
+            return;
+        }
         let mut finished = Vec::new();
         let results = canvas.tasks.iter().filter_map(|((canvas_id, node), (id, request))| {
             let Some(entry) = self.studio.entries.iter().find(|entry| entry.id == *id) else {
@@ -215,7 +277,7 @@ impl MuseWindow {
         }
     }
 
-    fn canvas_reply(&self, message: Value) {
+    pub(super) fn canvas_reply(&self, message: Value) {
         if let Some(canvas) = &self.canvas {
             canvas.send(message);
         }
@@ -235,7 +297,19 @@ impl MuseWindow {
         }
     }
 
-    fn handle_canvas_action(&mut self, message: &Value, cx: &mut Context<Self>) {
+    fn handle_canvas_action(
+        &mut self,
+        message: &Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.canvas_gallery.editor
+            || !self.canvas_gallery.loaded
+            || self.canvas_gallery.opening
+            || self.canvas_gallery.leave.is_some()
+        {
+            return;
+        }
         let result = (|| -> Result<(), String> {
             if !self.save_enabled {
                 return Err("本地配置不可写，未切换画布".into());
@@ -283,7 +357,17 @@ impl MuseWindow {
             Ok(())
         })();
         match result {
-            Ok(()) => self.send_canvas_loaded(None),
+            Ok(()) => {
+                if let Some(canvas) = &self.canvas {
+                    self.canvas_gallery.library = Some(canvas.library.clone());
+                    self.canvas_gallery.target = Some(canvas.library.active);
+                }
+                if message["action"] == "delete" {
+                    self.finish_canvas_leave(None, window, cx);
+                } else {
+                    self.send_canvas_loaded(None);
+                }
+            }
             Err(error)
                 if self
                     .canvas
@@ -303,6 +387,13 @@ impl MuseWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        if !self.canvas_gallery.editor
+            || !self.canvas_gallery.loaded
+            || self.canvas_gallery.opening
+            || self.canvas_gallery.leave.is_some()
+        {
+            return Err("画布尚未准备好，请稍后重试".into());
+        }
         if !self.save_enabled || self.has_browser_overlay() {
             return Err("请先关闭对话框并确认本地配置可写".into());
         }

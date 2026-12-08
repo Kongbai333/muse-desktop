@@ -139,7 +139,7 @@ impl MuseWindow {
         cx.notify();
     }
 
-    fn render_conversation_list(&self, width: f32, cx: &Context<Self>) -> Div {
+    pub(super) fn render_conversation_list(&self, width: f32, cx: &Context<Self>) -> Div {
         let rows = self
             .studio
             .ordered_conversations()
@@ -275,7 +275,7 @@ impl MuseWindow {
             .flex_none()
             .flex()
             .flex_col()
-            .bg(rgb(tone(0xFAFAFB, 0x1D1D21)))
+            .bg(rgb(colors().panel))
             .border_r_1()
             .border_color(rgb(tone(0xECECEF, 0x36363E)))
             .child(
@@ -291,7 +291,7 @@ impl MuseWindow {
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(colors().text))
-                            .child("会话"),
+                            .child("历史记录"),
                     )
                     .child(
                         div()
@@ -321,7 +321,7 @@ impl MuseWindow {
                                 .flex_1()
                                 .text_size(px(13.))
                                 .text_color(rgb(colors().text))
-                                .child("新建会话"),
+                                .child("新建创作"),
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.new_studio_conversation(window, cx)
@@ -340,267 +340,6 @@ impl MuseWindow {
                     .gap(px(2.))
                     .children(rows),
             )
-    }
-
-    pub(super) fn render_studio_home(
-        &self,
-        available: f32,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let height = (f32::from(window.viewport_size().height)
-            - crate::theme::TITLEBAR
-            - crate::theme::STATUS)
-            .max(1.);
-        let list_width = if self.studio.conversations_open && available >= 760. {
-            232.
-        } else {
-            0.
-        };
-        let main = (available - list_width).max(1.);
-        let column_width = (main - if main < 760. { 48. } else { 96. }).clamp(240., 780.);
-        let inset = ((main - column_width) / 2.).max(12.);
-        let active = self.studio.active;
-        let entries = self
-            .studio
-            .entries
-            .iter()
-            .filter(|entry| entry.mode != Mode::Chat && entry.conversation == active)
-            .collect::<Vec<_>>();
-        let title = self.studio.title(active);
-        let running = self
-            .workspace
-            .accounts
-            .iter()
-            .filter(|account| self.browsers.account_running(account.id))
-            .count();
-        let header_button = |id: &'static str, icon: &'static str, hint: &'static str| {
-            super::chrome::keyboard_control(div().id(id))
-                .size(px(28.))
-                .rounded_md()
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(colors().fill)))
-                .child(glyph(icon, 15., colors().secondary))
-                .tooltip(move |_, cx| cx.new(|_| StudioHint(hint.into())).into())
-        };
-        let header = div()
-            .h(px(54.))
-            .bg(rgb(colors().surface))
-            .border_b_1()
-            .border_color(rgb(colors().line))
-            .flex_none()
-            .px(px(inset.min(28.)))
-            .flex()
-            .items_center()
-            .gap_2()
-            .when(available >= 760., |element| {
-                element.child(
-                    header_button(
-                        "studio-conversations-toggle",
-                        "layout-sidebar",
-                        if self.studio.conversations_open {
-                            "收起会话列表"
-                        } else {
-                            "展开会话列表"
-                        },
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.studio.conversations_open = !this.studio.conversations_open;
-                        cx.notify();
-                    })),
-                )
-            })
-            .when(list_width == 0., |element| {
-                element.child(
-                    header_button("studio-new-conversation", "plus", "新建会话").on_click(
-                        cx.listener(|this, _, window, cx| this.new_studio_conversation(window, cx)),
-                    ),
-                )
-            })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(colors().text))
-                    .child(title),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .h(px(28.))
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .rounded_lg()
-                    .bg(rgb(colors().fill))
-                    .text_size(px(12.))
-                    .text_color(rgb(colors().secondary))
-                    .child(format!(
-                        "已启动 {running} / {} 个账号",
-                        self.workspace.accounts.len()
-                    )),
-            )
-            .child(
-                header_button("studio-bottom", "chevron-down", "回到最新记录").on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.studio.scroll.scroll_to_bottom();
-                        cx.notify();
-                    }),
-                ),
-            );
-
-        let mut content = div()
-            .w(px(column_width))
-            .flex_none()
-            .pb_6()
-            .flex()
-            .flex_col();
-        if entries.is_empty() {
-            const STARTERS: [(&str, &str); 3] = [
-                ("风格和细节", "胶片颗粒，低饱和，柔和侧光，画面留白"),
-                ("动作和氛围", "人物回头的一瞬，风吹起衣角，黄昏的逆光"),
-                ("描述镜头", "低角度广角，镜头缓慢推进，跟随主体"),
-            ];
-            content = content
-                .pt(px(72.))
-                .px(px(6.))
-                .child(
-                    div()
-                        .text_size(px(24.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(colors().text))
-                        .child("创作工作室"),
-                )
-                .child(
-                    div()
-                        .mt(px(12.))
-                        .text_size(px(14.))
-                        .text_color(rgb(colors().secondary))
-                        .child("提示词示例"),
-                )
-                .child(div().h(px(24.)))
-                .children(STARTERS.iter().enumerate().map(|(index, &(kind, text))| {
-                    div()
-                        .id(SharedString::from(format!("studio-starter-{index}")))
-                        .px(px(6.))
-                        .py(px(13.))
-                        .border_t_1()
-                        .border_color(rgb(colors().line))
-                        .flex()
-                        .items_start()
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgb(colors().fill)))
-                        .child(
-                            div()
-                                .w(px(84.))
-                                .flex_none()
-                                .text_size(px(12.))
-                                .line_height(px(20.))
-                                .text_color(rgb(colors().secondary))
-                                .child(kind),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(13.5))
-                                .line_height(px(20.))
-                                .text_color(rgb(colors().text))
-                                .child(text),
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.studio
-                                .input
-                                .update(cx, |input, cx| input.set_text(text, cx));
-                            window.focus(&this.studio.input.read(cx).focus_handle(cx));
-                            cx.notify();
-                        }))
-                }));
-        } else {
-            // Oldest at the top and the newest at the bottom, like the phone app.
-            content = content.pt_2();
-            for entry in entries {
-                content = content.child(self.render_studio_entry(entry, column_width, cx));
-            }
-        }
-        let transcript = div()
-            .id("studio-transcript")
-            .w_full()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.studio.scroll)
-            .flex()
-            .flex_col()
-            .items_center()
-            .child(crate::motion::animate(
-                content,
-                self.studio.conversation_transition,
-                self.motion_policy,
-                MotionKind::Modal,
-                6.,
-            ))
-            .child(self.studio_layout_probe("transcript"));
-        let main_column = div()
-            .relative()
-            .w(px(main))
-            .h_full()
-            .flex_none()
-            .min_w_0()
-            .min_h_0()
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .child(header)
-            .child(transcript)
-            .child(
-                div()
-                    .w_full()
-                    .flex_none()
-                    .px(px(inset))
-                    .pt_3()
-                    .pb_5()
-                    .child(self.render_studio_composer(column_width, window, cx)),
-            );
-        let mut home = div()
-            .id("studio-home")
-            .relative()
-            .w(px(available))
-            .h(px(height))
-            .flex_none()
-            .min_w_0()
-            .min_h_0()
-            .overflow_hidden()
-            .flex()
-            .bg(rgb(colors().canvas))
-            .text_size(px(14.))
-            .text_color(rgb(colors().text))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.close_studio_panels(window, cx);
-                    if this.studio.conversation_delete.take().is_some() {
-                        cx.notify();
-                    }
-                }),
-            )
-            .when(list_width > 0., |element| {
-                element.child(self.render_conversation_list(list_width, cx))
-            })
-            .child(main_column)
-            .child(self.studio_layout_probe("home"));
-        if let Some(menu) = self.render_studio_entry_menu(cx) {
-            home = home.child(menu);
-        }
-        home
     }
 
     // Opt-in geometry report; records bounds only, never account or conversation contents.
