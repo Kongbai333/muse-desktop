@@ -1913,19 +1913,29 @@ impl MuseWindow {
                     .all(|a| a.quota.remaining_ratio().is_none());
                 let shared = self.markers.get(&smoke.first) == smoke.first_marker.as_ref();
                 let mut follows_panels = true;
+                // 新外壳收起主导航，浏览器的账号栏保持显示；诊断沿用真实布局入口。
                 // 在诊断窗口模拟关闭动画，不改 Windows 的全局设置。
                 let system_motion = self.motion_policy;
+                let navigation_collapsed = self.shell.collapsed;
                 self.motion_policy = crate::motion::MotionPolicy::from_setting(Some(false));
                 for (sidebar, inspector) in
                     [(true, false), (false, false), (true, true), (false, true)]
                 {
-                    self.sidebar.collapsed = !sidebar;
+                    self.shell.collapsed = !sidebar;
                     self.inspector_open = inspector;
                     self.animate_chrome_layout(window, cx);
                     let now = Instant::now();
                     follows_panels &= !self.sidebar_motion.is_animating(now)
+                        && !self.navigation_motion.is_animating(now)
                         && !self.inspector_motion.is_animating(now)
-                        && self.sidebar_motion.value_at(now) == self.sidebar.preferred_extent()
+                        && self.sidebar_motion.value_at(now)
+                            == self.sidebar.width + crate::sidebar_state::DIVIDER
+                        && self.navigation_motion.value_at(now)
+                            == if sidebar {
+                                crate::theme::NAVIGATION
+                            } else {
+                                crate::theme::NAVIGATION_COMPACT
+                            }
                         && self.inspector_motion.value_at(now)
                             == if inspector {
                                 crate::theme::INSPECTOR
@@ -1952,7 +1962,7 @@ impl MuseWindow {
                     });
                 }
                 self.motion_policy = system_motion;
-                self.sidebar.collapsed = false;
+                self.shell.collapsed = navigation_collapsed;
                 self.inspector_open = false;
                 self.retarget_panel_layout(None);
                 self.show_start_page = true;
